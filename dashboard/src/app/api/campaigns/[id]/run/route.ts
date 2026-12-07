@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { requireCampaign } from "@/lib/api-auth";
 import { setCampaignRunningStatus } from "@/lib/campaigns";
 import { getCampaignReadiness } from "@/lib/campaign-readiness";
 import { startGpuForCampaign, stopGpuForCampaign } from "@/lib/gpu/orchestrator";
@@ -76,6 +77,8 @@ export async function POST(request: Request, { params }: RouteParams) {
   let dialingResult: DialingResult | null = null;
   try {
     const { id } = await params;
+    const auth = await requireCampaign(id);
+    if (!auth.ok) return auth.response;
     let body: Body = {};
     try {
       body = (await request.json()) as Body;

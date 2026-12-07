@@ -2,7 +2,9 @@
 # Why is the phone not ringing? Run on ViciDial as root.
 set -euo pipefail
 
-M="${MYSQL_CMD:-mysql -u custom -pcustom1234 asterisk}"
+# DB access: as root on the dialer, `mysql asterisk` uses /root/.my.cnf. Otherwise
+# export MYSQL_CMD="mysql -u <user> -p<pass> asterisk" before running (never commit passwords).
+M="${MYSQL_CMD:-mysql asterisk}"
 CAMP="${1:-testing}"
 AGENT="${2:-6666}"
 PHONE="${3:-923142222318}"

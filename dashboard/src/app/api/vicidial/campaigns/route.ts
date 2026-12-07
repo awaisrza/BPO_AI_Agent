@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
-import { ensureOrganizationForApi } from "@/lib/auth";
+import { requireOrg } from "@/lib/api-auth";
 import { fetchVicidialCampaigns } from "@/lib/vicidial/campaigns";
 import { resolveVicidialCreds } from "@/lib/vicidial/connection";
 
 export async function GET() {
-  const org = await ensureOrganizationForApi();
-  const emptyOrg = { vicidial_url: null, vicidial_user: null, vicidial_pass: null };
-  const { baseUrl, user, pass, userGroups, configured } = resolveVicidialCreds(org ?? emptyOrg);
+  const auth = await requireOrg();
+  if (!auth.ok) return auth.response;
+  const { org } = auth.ctx;
+  const { baseUrl, user, pass, userGroups, configured } = resolveVicidialCreds(org);
 
   if (!configured) {
     return NextResponse.json(

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { requireOrg } from "@/lib/api-auth";
 import { createClient } from "@/lib/supabase/server";
 import { isSupabaseConfigured } from "@/lib/supabase/config";
 
@@ -14,6 +15,9 @@ export async function GET(_request: Request, { params }: RouteParams) {
     return NextResponse.json({ error: "Call id required." }, { status: 400 });
   }
 
+  const auth = await requireOrg();
+  if (!auth.ok) return auth.response;
+
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("calls")
@@ -21,6 +25,7 @@ export async function GET(_request: Request, { params }: RouteParams) {
       "id, phone, duration_sec, outcome, disposition, transferred, sentiment, transcript_json, created_at, campaigns(name)",
     )
     .eq("id", id)
+    .eq("org_id", auth.ctx.org.id)
     .maybeSingle();
 
   if (error) {

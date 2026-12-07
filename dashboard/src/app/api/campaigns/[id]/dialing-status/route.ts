@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { requireCampaign } from "@/lib/api-auth";
 import { setCampaignRunningStatus } from "@/lib/campaigns";
 import { stopGpuForCampaign } from "@/lib/gpu/orchestrator";
 import { createClient } from "@/lib/supabase/server";
@@ -21,6 +22,8 @@ export async function GET(_request: Request, { params }: RouteParams) {
   }
 
   const { id } = await params;
+  const auth = await requireCampaign(id);
+  if (!auth.ok) return auth.response;
   const supabase = await createClient();
   const { data: campaign } = await supabase
     .from("campaigns")

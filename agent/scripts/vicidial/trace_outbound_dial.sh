@@ -3,7 +3,9 @@
 # Usage: bash trace_outbound_dial.sh [campaign] [phone_code] [phone_number]
 set -euo pipefail
 
-M="${MYSQL_CMD:-mysql -u custom -pcustom1234 asterisk}"
+# DB access: as root on the dialer, `mysql asterisk` uses /root/.my.cnf. Otherwise
+# export MYSQL_CMD="mysql -u <user> -p<pass> asterisk" before running (never commit passwords).
+M="${MYSQL_CMD:-mysql asterisk}"
 CAMP="${1:-testing}"
 PCODE="${2:-92}"
 PNUM="${3:-3142222318}"
@@ -96,7 +98,7 @@ else
     SELECT h.hopper_id, h.status, l.phone_code, l.phone_number
     FROM vicidial_hopper h JOIN vicidial_list l ON h.lead_id=l.lead_id
     WHERE h.campaign_id='$CAMP';"
-  echo "Wait 30-60s. Watch: watch -n2 \"mysql -u custom -pcustom1234 asterisk -N -e 'SELECT COUNT(*) FROM vicidial_auto_calls WHERE call_time > NOW()-INTERVAL 2 MINUTE'\""
+  echo "Wait 30-60s. Watch: watch -n2 \"$M -N -e 'SELECT COUNT(*) FROM vicidial_auto_calls WHERE call_time > NOW()-INTERVAL 2 MINUTE'\""
 fi
 
 echo

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { ensureOrganizationForApi, getProfile } from "@/lib/auth";
+import { requireOrg } from "@/lib/api-auth";
 import { resolveVicidialCreds, testVicidialConnection } from "@/lib/vicidial/connection";
 
 type TestBody = {
@@ -16,22 +16,12 @@ export async function POST(request: Request) {
     body = {};
   }
 
-  const hasInlinePassword = Boolean(body.vicidial_pass?.trim());
-  const org = await ensureOrganizationForApi();
+  // Signed-in users only: this route makes the server call a URL the user typed.
+  const auth = await requireOrg();
+  if (!auth.ok) return auth.response;
+  const { org } = auth.ctx;
 
-  if (!org && !hasInlinePassword) {
-    const profile = await getProfile();
-    return NextResponse.json(
-      {
-        error: profile
-          ? "Organization not found. Add SUPABASE_SERVICE_ROLE_KEY to .env.local or sign in again."
-          : "Enter your API password to test, or sign in and save settings first.",
-      },
-      { status: 404 },
-    );
-  }
-
-  const creds = resolveVicidialCreds(org ?? { vicidial_url: null, vicidial_user: null, vicidial_pass: null }, {
+  const creds = resolveVicidialCreds(org, {
     vicidial_url: body.vicidial_url,
     vicidial_user: body.vicidial_user,
     vicidial_pass: body.vicidial_pass || undefined,
