@@ -1046,4 +1046,7 @@ class ConversationEngine:
             return Turn(self.script.transfer_line, Action.TRANSFER)
 
         self.state = State.END
+        if self._failed_rules:
+            # Answered everything but missed a required answer — not a refusal.
+            return Turn(self.script.disqualified_line, Action.HANGUP)
         return Turn(self.script.not_interested_line, Action.HANGUP)

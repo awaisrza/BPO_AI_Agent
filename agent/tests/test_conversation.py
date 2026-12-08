@@ -919,6 +919,7 @@ def test_continue_on_fail_finishes_questions_then_no_transfer():
     assert "Medicaid" in turn.reply          # kept going
     turn = e.handle("no")
     assert turn.action == Action.HANGUP      # rule failed earlier -> no transfer
+    assert "isn't a fit" in turn.reply       # polite "not a fit", not the opt-out line
 
 
 def test_strict_rules_replace_majority_rule():
