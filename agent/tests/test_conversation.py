@@ -701,3 +701,164 @@ def test_soft_no_requeues_consent_followup():
     assert "eligibility" in turn.reply.lower() or "thirty" in turn.reply.lower()
     follow = e.take_pending_followup()
     assert follow and "Part A" in follow
+
+
+# --- Call review 2026-12-08: garbled STT + "No." must not hang up a likely lead ---
+
+def _medicare_engine(**kwargs) -> ConversationEngine:
+    script = ScriptConfig(
+        greeting="Hey, this is Alex calling from Healthcare Benefits. How are you doing today?",
+        pitch=(
+            "I'm calling to see if you might qualify for additional benefits with your "
+            "current Medicare plan. Do you have Medicare Part A and Part B?"
+        ),
+        qualifying_questions=["How old are you?"],
+        not_interested_line="No problem at all, thanks for your time.",
+    )
+    e = ConversationEngine(script=script, **kwargs)
+    e.open()
+    return e
+
+
+def test_reviewed_call_no_longer_hangs_up():
+    e = _medicare_engine()
+    e.handle("I'm fine.")                       # pitch + Part A/B
+    turn = e.handle("You know what I do?")      # garbled "yes I do"
+    assert "old" in turn.reply.lower()
+    turn = e.handle("Yes.")                     # not an age -> yes/no fallback
+    assert turn.reply == "Are you 65 or older?"
+    turn = e.handle("Later o'clock.")           # STT garbage is NOT a refusal
+    assert turn.action == Action.SPEAK
+    assert "eligibility" not in turn.reply.lower()
+    assert "65" in turn.reply
+    turn = e.handle("laid up.")                 # retries used up, Part A/B was yes
+    assert turn.action == Action.TRANSFER
+
+
+def test_no_to_age_fallback_is_an_answer_not_a_hangup():
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    e.handle("hmm")                             # -> "Are you 65 or older?"
+    turn = e.handle("No.")
+    # Treated as the answer "under 65" — no rebuttal, no opt-out. The existing
+    # majority rule (Part A/B yes = 1 of 2) then decides; here that is a transfer.
+    assert turn.action == Action.TRANSFER
+    assert "eligibility" not in turn.reply.lower()
+
+
+def test_bare_no_to_age_question_asks_yes_no_version():
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    turn = e.handle("No.")
+    assert turn.action == Action.SPEAK
+    assert turn.reply == "Are you 65 or older?"
+
+
+def test_age_fallback_yes_qualifies():
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    e.handle("what")
+    turn = e.handle("yes I am")
+    assert turn.action == Action.TRANSFER
+
+
+def test_spoken_age_words_are_understood():
+    from app.conversation import _extract_age_years
+
+    assert _extract_age_years("I'm sixty five") == 65
+    assert _extract_age_years("eighty-two years old") == 82
+    assert _extract_age_years("ninety") == 90
+    assert _extract_age_years("a hundred") == 100
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    assert e.handle("I'm seventy one").action == Action.TRANSFER
+
+
+def test_explicit_opt_out_hangs_up_with_dnc():
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    turn = e.handle("please take me off your list")
+    assert turn.action == Action.HANGUP
+    assert turn.disposition == "DNC"
+    assert "list" in turn.reply.lower()
+
+
+def test_later_and_busy_words_alone_are_not_refusals():
+    from app.conversation import heuristic_classifier
+
+    assert heuristic_classifier("later o'clock") != Intent.NEGATIVE
+    assert heuristic_classifier("I'm busy right now") == Intent.NEGATIVE
+    assert heuristic_classifier("call me back later") == Intent.NEGATIVE
+
+
+def test_part_a_no_still_gets_soft_rebuttal():
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    turn = e.handle("No.")
+    assert turn.action == Action.SPEAK
+    assert e.take_pending_followup().startswith("Do you have Medicare Part A")
+
+
+def test_interpreter_reads_garbled_age():
+    calls = []
+
+    def interpret(question, utterance):
+        calls.append((question, utterance))
+        return {"answer": "unclear", "age": 80}
+
+    e = _medicare_engine(interpret_answer=interpret)
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    turn = e.handle("Later o'clock.")
+    assert calls == [("How old are you?", "Later o'clock.")]
+    assert turn.action == Action.TRANSFER
+
+
+def test_interpreter_failure_falls_back_to_rules():
+    def boom(question, utterance):
+        raise RuntimeError("timeout")
+
+    e = _medicare_engine(interpret_answer=boom)
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    assert e.handle("laid up").reply == "Are you 65 or older?"
+
+
+def test_retry_cap_without_any_yes_moves_on():
+    script = ScriptConfig(
+        greeting="Hi.",
+        pitch="Quick check. Ready?",
+        qualifying_questions=["Do you own your home?", "Is your bill over 100 dollars?"],
+    )
+    e = ConversationEngine(script=script)
+    e.open()
+    e.handle("ok")
+    e.handle("yes")                    # consent -> Q1
+    e.handle("hmm")                    # repeat Q1
+    e.handle("hmm")                    # yes or no?
+    turn = e.handle("hmm")             # give up on Q1 -> Q2 (no yes yet, no transfer)
+    assert turn.reply == "Is your bill over 100 dollars?"
+
+
+def test_gemini_interpretation_parsing():
+    from app.gemini import _parse_interpretation
+
+    assert _parse_interpretation('```json\n{"answer": "yes", "age": null}\n```') == {"answer": "yes", "age": None}
+    assert _parse_interpretation('{"answer": "maybe", "age": "80"}') == {"answer": "unclear", "age": 80}
+    assert _parse_interpretation('{"answer": "no", "age": 7}') == {"answer": "no", "age": None}
+    assert _parse_interpretation("not json") is None
+
+
+def test_new_lines_are_pre_recorded():
+    from app.conversation import _AGE_FALLBACK_QUESTION
+    from app.pipeline import _script_cache_lines
+    from app.speech_renderer import prepare_for_speech
+
+    e = _medicare_engine()
+    lines = set(_script_cache_lines(e.script, telephony=True))
+    assert prepare_for_speech(_AGE_FALLBACK_QUESTION) in lines
+    assert any("off our list" in line for line in lines)

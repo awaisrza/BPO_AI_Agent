@@ -38,6 +38,8 @@ class ScriptConfig(BaseModel):
     )
     transfer_line: str = "Perfect — let me connect you with a specialist right now, one moment."
     not_interested_line: str = "No problem at all, thanks for your time. Have a great day!"
+    # Spoken only when the caller explicitly asks not to be called (disposition DNC).
+    dnc_line: str = "Understood — I'll take your number off our list. Have a good day."
     transfer_preset: str | None = None
     transfer_closer_user: str | None = None
     transfer_closer_name: str | None = None
@@ -60,6 +62,10 @@ class ScriptConfig(BaseModel):
             ),
             not_interested_line=str(
                 data.get("not_interested_line") or "No problem at all, thanks for your time. Have a great day!"
+            ),
+            dnc_line=str(
+                data.get("dnc_line")
+                or "Understood — I'll take your number off our list. Have a good day."
             ),
             transfer_preset=data.get("transfer_preset"),
             transfer_closer_user=data.get("transfer_closer_user"),

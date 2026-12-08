@@ -295,7 +295,8 @@ def engine_expects_yes_no_qualify_answer(engine: ConversationEngine) -> bool:
     if engine._qualify_idx <= 0:
         return False
     current = engine._active_questions()[engine._qualify_idx - 1]
-    return not _is_age_question(current)
+    # After "Are you 65 or older?" the age question is answered with yes/no too.
+    return not _is_age_question(current) or engine._age_fallback_asked
 
 
 def should_telephony_barge_in(text: str, engine: ConversationEngine) -> bool:
@@ -1552,7 +1553,7 @@ class FronterProcessor(FrameProcessor):  # type: ignore[misc]
             if self._mic_test:
                 logger.info("MIC TEST -> call ended (hangup simulated)")
             else:
-                await self._execute_hangup()
+                await self._execute_hangup(turn.disposition or "NI")
             # Keep Telnyx media alive during phone tests so a disposition line
             # does not tear down the stream before the caller hears it.
             if not self._telephony_phone_test:
@@ -1684,20 +1685,22 @@ class FronterProcessor(FrameProcessor):  # type: ignore[misc]
 
                 trace_call(f"=== WARNING: warm transfer failed: {result[:160]} ===")
 
-    async def _execute_hangup(self) -> None:
+    async def _execute_hangup(self, status: str = "NI") -> None:
         if self._vici is None:
             logger.warning("Hangup skipped — no ViciDial client")
             return
         if self._vicidial_call_id:
-            logger.info(f"FSM -> remote-agent HANGUP call_id={self._vicidial_call_id}")
+            logger.info(
+                f"FSM -> remote-agent HANGUP call_id={self._vicidial_call_id} status={status}"
+            )
             result = await self._vici.remote_agent_hangup(
-                self._agent_user, self._vicidial_call_id, status="NI"
+                self._agent_user, self._vicidial_call_id, status=status
             )
             if not ViciDialClient.api_succeeded(result):
                 logger.error(f"Remote-agent hangup failed: {result[:200]}")
             return
-        logger.info("FSM -> disposition + hangup")
-        await self._vici.set_disposition(self._agent_user, "NI")
+        logger.info(f"FSM -> disposition {status} + hangup")
+        await self._vici.set_disposition(self._agent_user, status)
         await self._vici.hangup(self._agent_user)
 
     async def process_frame(self, frame, direction):  # type: ignore[override]
@@ -1928,7 +1931,11 @@ def _script_cache_lines(script: ScriptConfig, *, telephony: bool = False) -> lis
             if body:
                 lines.append(body)
         lines.append(consent_q if consent_q.endswith("?") else f"{consent_q}?")
-    lines.extend([script.transfer_line, script.not_interested_line])
+    lines.extend([script.transfer_line, script.not_interested_line, script.dnc_line])
+    from .conversation import _AGE_FALLBACK_QUESTION, _AGE_FALLBACK_RETRY, _is_age_question as _is_age_q
+
+    if any(_is_age_q(q) for q in questions):
+        lines.extend([_AGE_FALLBACK_QUESTION, _AGE_FALLBACK_RETRY])
     for entry in script.knowledge_base:
         answer = prepare_for_speech(entry.answer)
         if not answer:
@@ -2379,11 +2386,14 @@ def build_pipeline(
         tts = tts_base
     vad = _build_vad(telephony=telephony)
 
+    from .gemini import interpret_enabled, interpret_qualify_answer
+
     engine = ConversationEngine(
         script=script,
         answer_offscript=lambda q, ctx: answer_offscript(
             q, ctx, script.knowledge_base, telephony=telephony
         ),
+        interpret_answer=interpret_qualify_answer if interpret_enabled() else None,
     )
     call_controller = CallController()
     vici = None if mic_test else (vicidial_client or ViciDialClient())

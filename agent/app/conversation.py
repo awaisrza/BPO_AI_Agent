@@ -133,18 +133,58 @@ _SCHEDULE_REPLY_MARKERS = (
     "works best for you tomorrow",
     "schedule",
 )
-_NEGATIVE = (
-    "no",
-    "nope",
-    "not interested",
-    "stop",
-    "remove me",
+# Explicit do-not-call requests: end the call at once, disposition DNC.
+_OPT_OUT = (
+    "stop calling",
+    "stop call me",
+    "quit calling",
     "don't call",
+    "dont call",
     "do not call",
-    "busy",
-    "later",
-    "no thanks",
+    "never call",
+    "remove me",
+    "remove my number",
+    "take me off",
+    "take my number off",
+    "off your list",
+    "off the list",
+    "lose my number",
+    "unsubscribe",
+    "stop",
 )
+# Firm refusals: one soft rebuttal, then a polite exit (disposition NI).
+_FIRM_NO = (
+    "not interested",
+    "no thanks",
+    "no thank you",
+    "i don't want",
+    "i do not want",
+    "don't want it",
+    "not for me",
+    "leave me alone",
+)
+# "Not now" — soft objection, never an opt-out. Multi-word only: STT garbage such as
+# "later o'clock" or "laid up" must not count as a refusal.
+_BUSY = (
+    "i'm busy",
+    "im busy",
+    "i am busy",
+    "busy right now",
+    "kind of busy",
+    "call me later",
+    "call back later",
+    "call me back",
+    "not a good time",
+    "bad time",
+    "not right now",
+    "can't talk",
+    "cannot talk",
+    "driving right now",
+)
+_BARE_NO = {"no", "nope", "nah", "no no", "no sir", "no ma'am", "no maam", "not really"}
+_NEGATIVE = (*_OPT_OUT, *_FIRM_NO, *_BUSY, "no", "nope", "nah")
+_AGE_FALLBACK_QUESTION = "Are you 65 or older?"
+_AGE_FALLBACK_RETRY = "Sorry — are you 65 or older? Just yes or no is fine."
 _QUESTION_MARKERS = (
     "what ",
     "how ",
@@ -201,6 +241,29 @@ def _looks_like_question(utterance: str) -> bool:
 
 def _is_consent(utterance: str) -> bool:
     return _matches_phrase(utterance, _CONSENT)
+
+
+def _clean(utterance: str) -> str:
+    return re.sub(r"[^\w\s']", " ", (utterance or "").strip().lower()).strip()
+
+
+def _is_opt_out(utterance: str) -> bool:
+    """Explicit 'stop calling / take me off your list' — must be honoured immediately."""
+    return _matches_phrase(_clean(utterance), _OPT_OUT)
+
+
+def _is_firm_no(utterance: str) -> bool:
+    return _matches_phrase(_clean(utterance), _FIRM_NO)
+
+
+def _is_bare_no(utterance: str) -> bool:
+    u = " ".join(_clean(utterance).split())
+    return u in _BARE_NO
+
+
+def _is_part_a_question(question: str) -> bool:
+    q = (question or "").lower()
+    return "part a" in q or "part b" in q or "have medicare" in q
 
 
 def _has_qualify_negation(utterance: str) -> bool:
@@ -284,11 +347,37 @@ def _ensure_part_a_first(questions: list[str], *, medicare: bool) -> list[str]:
     return [_PART_A_QUESTION, *out]
 
 
+_UNITS = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9,
+}
+_TENS = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fourty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+
+
+def _spoken_numbers_to_digits(text: str) -> str:
+    """'sixty five' / 'eighty-two' / 'a hundred' -> '65' / '82' / '100' (ages only)."""
+    t = text.replace("-", " ")
+    t = re.sub(r"\b(?:a|one) hundred\b", "100", t)
+
+    def _tens(match: re.Match) -> str:
+        tens = _TENS[match.group(1)]
+        unit = _UNITS.get(match.group(2) or "", 0)
+        return str(tens + unit)
+
+    tens_words = "|".join(_TENS)
+    unit_words = "|".join(_UNITS)
+    return re.sub(rf"\b({tens_words})(?:\s+({unit_words}))?\b", _tens, t)
+
+
 def _extract_age_years(utterance: str) -> int | None:
-    """Pull a plausible adult age from speech (65, I'm 75, 90 years old)."""
+    """Pull a plausible adult age from speech (65, I'm 75, ninety years old, sixty-five)."""
     u = (utterance or "").strip().lower()
     if not u:
         return None
+    u = _spoken_numbers_to_digits(u)
     # Prefer patterns with age context first.
     for pattern in (
         r"\b(?:i(?:'?m| am)|age(?:\s+is)?|turned)\s*(\d{2,3})\b",
@@ -337,9 +426,11 @@ def heuristic_classifier(utterance: str, _context: str = "") -> Intent:
     u = utterance.strip().lower()
     if not u:
         return Intent.UNCLEAR
+    if _is_opt_out(u):
+        return Intent.NEGATIVE
     if _looks_like_question(u):
         return Intent.QUESTION
-    if _matches_phrase(u, _NEGATIVE):
+    if _matches_phrase(_clean(u), _NEGATIVE):
         return Intent.NEGATIVE
     if _is_consent(u):
         return Intent.POSITIVE
@@ -352,6 +443,14 @@ def heuristic_classifier(utterance: str, _context: str = "") -> Intent:
 class Turn:
     reply: str
     action: Action
+    # ViciDial status for HANGUP turns: "NI" (not interested) or "DNC" (opt-out).
+    disposition: str = "NI"
+
+
+# Optional model fallback for replies the rules can't read (garbled STT, long answers).
+# Called as interpret(question, utterance) -> {"answer": "yes"|"no"|"unclear"|"opt_out"|
+# "not_interested", "age": int | None} or None.
+Interpreter = Callable[[str, str], Optional[dict]]
 
 
 @dataclass
@@ -359,6 +458,9 @@ class ConversationEngine:
     script: ScriptConfig = field(default_factory=ScriptConfig)
     classify: Classifier = heuristic_classifier
     answer_offscript: Optional[Callable[[str, str], str]] = None
+    interpret_answer: Optional[Interpreter] = None
+    # Unclear replies allowed per question before we move on (or transfer).
+    max_question_retries: int = 2
 
     state: State = State.GREETING
     _qualify_idx: int = 0
@@ -370,6 +472,7 @@ class ConversationEngine:
     _last_reply: str = ""
     _consent_misses: int = 0
     _unclear_at_qualify: int = 0
+    _age_fallback_asked: bool = False
     _answered_kb_pre_consent: bool = False
     _pending_followup: str = ""
     # Telephony: False until direct greeting PCM finishes — blocks pitch on echo STT.
@@ -453,12 +556,77 @@ class ConversationEngine:
         if not questions or self._qualify_idx == 0:
             return Turn("Sorry, could you repeat that?", Action.SPEAK)
         current = questions[self._qualify_idx - 1]
-        if self._unclear_at_qualify == 0:
-            self._unclear_at_qualify += 1
-            return self._speak_new(current)
+        self._unclear_at_qualify += 1
+        misses = self._unclear_at_qualify
+        if misses > self.max_question_retries:
+            return self._give_up_on_question()
         if _is_age_question(current):
-            return self._speak_new("Sorry — what age are you?")
+            # Spoken numbers are the hardest thing for phone STT — switch to yes/no.
+            if not self._age_fallback_asked:
+                self._age_fallback_asked = True
+                return self._speak_new(_AGE_FALLBACK_QUESTION)
+            return self._speak_new(_AGE_FALLBACK_RETRY)
+        if misses == 1:
+            return self._speak_new(current)
         return self._speak_new("Sorry — could you say yes or no?")
+
+    def _give_up_on_question(self) -> Turn:
+        """Retries used up: hand a likely lead to a human, otherwise move on."""
+        self._unclear_at_qualify = 0
+        self._age_fallback_asked = False
+        if self._positives > 0:
+            # Already said yes to something (e.g. Part A/B) — a closer sorts out the rest.
+            self.state = State.TRANSFER
+            return Turn(self.script.transfer_line, Action.TRANSFER)
+        return self._next_qualifier()
+
+    def _current_question(self) -> str:
+        questions = self._active_questions()
+        if not self._pitch_confirmed or self._qualify_idx == 0 or not questions:
+            return ""
+        return questions[self._qualify_idx - 1]
+
+    def _effective_question(self) -> str:
+        current = self._current_question()
+        if current and _is_age_question(current) and self._age_fallback_asked:
+            return _AGE_FALLBACK_QUESTION
+        return current
+
+    def _interpret(self, utterance: str) -> Turn | None:
+        """Ask the model to read an unclear qualify answer. None = still unclear."""
+        if self.interpret_answer is None or self.state != State.QUALIFY:
+            return None
+        question = self._effective_question()
+        if not question:
+            return None
+        try:
+            result = self.interpret_answer(question, utterance) or {}
+        except Exception:  # noqa: BLE001 — never let the model break the call
+            return None
+        answer = str(result.get("answer") or "").lower()
+        age = result.get("age")
+        if answer == "opt_out":
+            return self._opt_out()
+        if _is_age_question(self._current_question()):
+            if isinstance(age, (int, float)) and 18 <= int(age) <= 120:
+                if int(age) >= 65:
+                    self._positives += 1
+                return self._next_qualifier()
+            if self._age_fallback_asked and answer in ("yes", "no"):
+                if answer == "yes":
+                    self._positives += 1
+                return self._next_qualifier()
+            return None
+        if answer == "yes":
+            self._positives += 1
+            return self._next_qualifier()
+        if answer == "no":
+            return self._next_qualifier()
+        return None
+
+    def _opt_out(self) -> Turn:
+        self.state = State.END
+        return Turn(self.script.dnc_line, Action.HANGUP, disposition="DNC")
 
     def _pitch_consent_question(self) -> str:
         pitch = prepare_for_speech(self.script.pitch)
@@ -651,7 +819,18 @@ class ConversationEngine:
         return self._speak_new(self.script.greeting)
 
     def handle(self, utterance: str) -> Turn:
+        if _is_opt_out(utterance):
+            return self._opt_out()
+
         intent = self.classify(utterance, self.state.value)
+
+        # A bare "no" mid-qualify is usually an ANSWER, not a refusal.
+        if intent == Intent.NEGATIVE and _is_bare_no(utterance):
+            current = self._current_question()
+            if current and not _is_part_a_question(current):
+                if _is_age_question(current) and not self._age_fallback_asked:
+                    return self._escalate()  # "no" isn't an age -> ask "65 or older?"
+                return self._next_qualifier()  # answered no (incl. "not 65 or older")
 
         if intent == Intent.NEGATIVE:
             self._negatives += 1
@@ -717,6 +896,12 @@ class ConversationEngine:
                         return self._next_qualifier()
                     if age_result == "no":
                         return self._next_qualifier()
+                    if self._age_fallback_asked and _is_qualify_yes(utterance):
+                        self._positives += 1
+                        return self._next_qualifier()
+                    interpreted = self._interpret(utterance)
+                    if interpreted is not None:
+                        return interpreted
                     # Bare "I am" / preamble — wait for the number, don't skip the question.
                     u = utterance.strip().lower().rstrip(".!?")
                     if u in {"i am", "im", "i m", "i'm"}:
@@ -752,6 +937,9 @@ class ConversationEngine:
                 self._positives += 1
                 return self._next_qualifier()
 
+            interpreted = self._interpret(utterance)
+            if interpreted is not None:
+                return interpreted
             return self._escalate()
 
         if self.state == State.TRANSFER:
@@ -761,6 +949,7 @@ class ConversationEngine:
 
     def _next_qualifier(self) -> Turn:
         self._unclear_at_qualify = 0
+        self._age_fallback_asked = False
         questions = self._active_questions()
         if self._qualify_idx < len(questions):
             q = questions[self._qualify_idx]
