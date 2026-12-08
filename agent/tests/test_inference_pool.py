@@ -28,7 +28,7 @@ def pool_client(monkeypatch):
     async def _fake_synthesize(text: str, *, sample_rate: int, telephony: bool) -> bytes:
         return b"\x00\x01" * 160
 
-    def _fake_warm(texts, *, sample_rate: int, telephony: bool):
+    def _fake_warm(texts, *, sample_rate: int, telephony: bool, org_id=None):
         return {"warmed": len(texts), "cache_size": len(texts)}
 
     def _fake_health():

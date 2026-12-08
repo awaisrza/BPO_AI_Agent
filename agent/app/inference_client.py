@@ -74,12 +74,15 @@ class InferenceClient:
         *,
         sample_rate: int,
         telephony: bool,
+        org_id: str | None = None,
     ) -> dict[str, Any]:
         payload = {
             "texts": texts,
             "sample_rate": sample_rate,
             "telephony": telephony,
         }
+        if org_id:
+            payload["org_id"] = org_id
         with httpx.Client(timeout=self._timeout) as client:
             resp = client.post(f"{self._base}/v1/cache/warm", json=payload)
             resp.raise_for_status()

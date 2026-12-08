@@ -104,7 +104,17 @@ export FLEET_MEDIA_BASE_PORT="$MEDIA_PORT"
 export SUPERVISOR_PORT="$SUP_PORT"
 
 echo "=== starting supervisor (media=${MEDIA_PORT}, supervisor=${SUP_PORT}) ==="
-echo "    Vast must map public 53604 -> internal ${SUP_PORT}, public 53512 -> internal ${MEDIA_PORT}"
+_sup_pub_var="VAST_TCP_PORT_${SUP_PORT}"
+_media_pub_var="VAST_TCP_PORT_${MEDIA_PORT}"
+if [ -n "${VAST_TCP_PORT_1111:-}" ]; then
+  echo "    Vast public ports: supervisor=${!_sup_pub_var:-NOT MAPPED} (internal ${SUP_PORT}), media=${!_media_pub_var:-NOT MAPPED} (internal ${MEDIA_PORT})"
+  if [ -z "${!_sup_pub_var:-}" ]; then
+    echo "    WARNING: internal port ${SUP_PORT} has no Vast public mapping. Mapped internal ports:"
+    env | grep '^VAST_TCP_PORT_' | sed 's/^VAST_TCP_PORT_/      internal /; s/=/ -> public /'
+  fi
+else
+  echo "    Vast must map a public port -> internal ${SUP_PORT}, and one -> internal ${MEDIA_PORT}"
+fi
 nohup python run_supervisor.py > /tmp/supervisor.log 2>&1 &
 sleep 20
 

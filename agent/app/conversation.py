@@ -76,8 +76,63 @@ _CONSENT = {
     "got it",
     "i see",
     "sounds good",
+    "that's good",
+    "that is good",
+    "thats good",
+    "thank you",
+    "thanks",
+    "i'm good",
+    "im good",
+    "i am good",
+    "all good",
 }
 _QUALIFY_YES = {"yes", "yeah", "yep", "sure", "correct", "absolutely", "definitely"}
+_QUALIFY_NEGATION_MARKERS = (
+    "don't know",
+    "do not know",
+    "dont know",
+    "not sure",
+    "don't think",
+    "do not think",
+    "don't believe",
+    "not really",
+    "i don't",
+    "i do not",
+    "i dont",
+    "no i",
+    "nope",
+    "never",
+    "can't",
+    "cannot",
+    "won't",
+    "will not",
+    "how i think",
+    "not that",
+    "i guess",
+)
+_DECISIONS_QUESTION_MARKERS = (
+    "make your own",
+    "your own decision",
+    "own decisions",
+    "decision",
+)
+_AGE_QUESTION_MARKERS = ("how old", "what age", "your age", "age are you", "years old")
+_CONSENT_QUESTION_MARKERS = (
+    "moment",
+    "eligibility check",
+    "quick check",
+    "have a second",
+    "fair enough",
+    "thirty seconds",
+    "30 seconds",
+)
+_PART_A_QUESTION = "Do you have Medicare Part A and Part B?"
+_SCHEDULE_REPLY_MARKERS = (
+    "what time works",
+    "call you back",
+    "works best for you tomorrow",
+    "schedule",
+)
 _NEGATIVE = (
     "no",
     "nope",
@@ -148,45 +203,114 @@ def _is_consent(utterance: str) -> bool:
     return _matches_phrase(utterance, _CONSENT)
 
 
-def _is_qualify_yes(utterance: str) -> bool:
+def _has_qualify_negation(utterance: str) -> bool:
     u = utterance.strip().lower()
     if not u:
         return False
-    words = [w for w in u.replace(",", " ").replace(".", " ").split() if w]
-    # Clear Medicare / ownership affirmatives even in longer PSTN replies.
-    if _matches_phrase(
-        u,
-        (
-            "i do",
-            "i have",
-            "part a",
-            "part b",
-            "both parts",
-            "have medicare",
-            "on medicare",
-        ),
-    ):
+    if _matches_phrase(u, _NEGATIVE):
         return True
-    # Embedded "yeah" in a long garbled sentence is not consent (e.g. "oh yeah I think that's a bit").
-    if len(words) <= 4:
-        if _matches_phrase(u, _QUALIFY_YES) or _is_consent(u):
+    return any(marker in u for marker in _QUALIFY_NEGATION_MARKERS)
+
+
+def _is_qualify_yes(utterance: str) -> bool:
+    """True for a clear yes on Part A / decisions — not 'yeah I don't know'."""
+    if _has_qualify_negation(utterance):
+        return False
+    if _is_consent(utterance):
+        # Bare consent words only — "yeah, …" with extra doubt is handled above.
+        u = utterance.strip().lower().rstrip(".!?")
+        if len(u.split()) <= 3 or _matches_phrase(u, ("i do", "i have", "yes i do", "yes i have")):
             return True
-    if _matches_phrase(
-        u,
-        (
-            "go on",
-            "go ahead",
-            "sounds good",
-            "i like",
-            "that works",
-            "that's fine",
-            "thats fine",
-            "okay go",
-            "ok go",
-        ),
-    ):
+        # "yeah" buried in a longer uncertain line is not a clean yes.
+        if len(u.split()) > 3:
+            return False
+        return True
+    u = utterance.strip().lower()
+    if not u:
+        return False
+    if _matches_phrase(u, ("i do", "i have", "yes i do", "yes i have", "yes i make")):
+        return True
+    words = set(u.replace(",", " ").replace(".", " ").split())
+    # Require a yes-token and no competing uncertainty for short answers.
+    if not (words & _QUALIFY_YES):
+        return False
+    if len(words) <= 4:
         return True
     return False
+
+
+def _is_age_question(question: str) -> bool:
+    q = (question or "").strip().lower()
+    return any(marker in q for marker in _AGE_QUESTION_MARKERS)
+
+
+def _is_decisions_question(question: str) -> bool:
+    q = (question or "").strip().lower()
+    return any(marker in q for marker in _DECISIONS_QUESTION_MARKERS)
+
+
+def _is_consent_question(question: str) -> bool:
+    q = (question or "").strip().lower()
+    return any(marker in q for marker in _CONSENT_QUESTION_MARKERS)
+
+
+def _is_schedule_kb_reply(reply: str) -> bool:
+    u = (reply or "").strip().lower()
+    return any(marker in u for marker in _SCHEDULE_REPLY_MARKERS)
+
+
+def _looks_like_medicare_script(script: ScriptConfig) -> bool:
+    blob = " ".join(
+        [
+            script.greeting or "",
+            script.pitch or "",
+            " ".join(script.qualifying_questions or []),
+        ]
+    ).lower()
+    return "medicare" in blob or "part a" in blob
+
+
+def _ensure_part_a_first(questions: list[str], *, medicare: bool) -> list[str]:
+    """Medicare fronter always asks Part A/B before age / other qualifies."""
+    if not medicare:
+        return questions
+    out = list(questions)
+    for i, q in enumerate(out):
+        if "part a" in q.lower():
+            if i == 0:
+                return out
+            item = out.pop(i)
+            return [item, *out]
+    return [_PART_A_QUESTION, *out]
+
+
+def _extract_age_years(utterance: str) -> int | None:
+    """Pull a plausible adult age from speech (65, I'm 75, 90 years old)."""
+    u = (utterance or "").strip().lower()
+    if not u:
+        return None
+    # Prefer patterns with age context first.
+    for pattern in (
+        r"\b(?:i(?:'?m| am)|age(?:\s+is)?|turned)\s*(\d{2,3})\b",
+        r"\b(\d{2,3})\s*(?:years?\s*old|yrs?\s*old|years?)\b",
+        r"\b(\d{2,3})\b",
+    ):
+        match = re.search(pattern, u)
+        if not match:
+            continue
+        age = int(match.group(1))
+        if 18 <= age <= 120:
+            return age
+    return None
+
+
+def _age_qualify_result(utterance: str) -> str | None:
+    """Return 'yes' / 'no' for an age answer, or None if not an age reply."""
+    age = _extract_age_years(utterance)
+    if age is None:
+        return None
+    # Medicare fronter: 65+ counts as qualifying; younger is an answered "no".
+    return "yes" if age >= 65 else "no"
 
 
 def _is_greeting_ack_only(utterance: str) -> bool:
@@ -194,6 +318,19 @@ def _is_greeting_ack_only(utterance: str) -> bool:
     if _is_consent(u) or _looks_like_question(u):
         return False
     return _matches_phrase(u, _GREETING_ACK)
+
+
+def _is_farewell_only(utterance: str) -> bool:
+    """Echo/phantom 'bye' during greeting — do not advance into the pitch."""
+    u = utterance.strip().lower().rstrip(".!?")
+    return u in {
+        "bye",
+        "goodbye",
+        "bye bye",
+        "see you",
+        "hang up",
+        "gotta go",
+    }
 
 
 def heuristic_classifier(utterance: str, _context: str = "") -> Intent:
@@ -235,7 +372,11 @@ class ConversationEngine:
     _unclear_at_qualify: int = 0
     _answered_kb_pre_consent: bool = False
     _pending_followup: str = ""
+    # Telephony: False until direct greeting PCM finishes — blocks pitch on echo STT.
+    _greeting_playback_done: bool = True
     _short_prompt: str = "Just a quick yes or no — do you have a moment?"
+    # Active qualify list for this call (may prepend Part A stripped from pitch).
+    _questions: list[str] = field(default_factory=list)
 
     def take_pending_followup(self) -> str:
         """Return and clear a deferred follow-up line (e.g. re-ask after KB)."""
@@ -247,6 +388,17 @@ class ConversationEngine:
         line = (text or "").strip()
         if line:
             self._pending_followup = line
+
+    def mark_greeting_playback_done(self) -> None:
+        """Call after greeting audio finishes (ViciDial direct PCM)."""
+        self._greeting_playback_done = True
+
+    def begin_telephony_greeting(self) -> None:
+        """Reset greeting gate before playing opening line on PSTN."""
+        self._greeting_playback_done = False
+
+    def _active_questions(self) -> list[str]:
+        return self._questions or list(self.script.qualifying_questions)
 
     def _consent_prompt(self) -> str:
         pitch = prepare_for_speech(self.script.pitch)
@@ -280,21 +432,32 @@ class ConversationEngine:
         self._last_reply = text
         return Turn(text, Action.SPEAK)
 
+    def _consent_already_in_last_reply(self) -> bool:
+        consent = self._consent_prompt().strip().lower()
+        if not consent:
+            return False
+        return consent in self._last_reply.strip().lower()
+
     def _escalate(self) -> Turn:
         """Move forward when we would repeat the same line again."""
         if not self._pitch_confirmed:
             if self._consent_misses == 0:
                 self._consent_misses += 1
+                # Pitch already ends with the consent question — do not repeat it verbatim.
+                if self._consent_already_in_last_reply():
+                    return self._speak_new(self._short_prompt)
                 return self._speak_new(self._consent_prompt())
             return self._speak_new(self._short_prompt)
 
-        questions = self.script.qualifying_questions
+        questions = self._active_questions()
         if not questions or self._qualify_idx == 0:
             return Turn("Sorry, could you repeat that?", Action.SPEAK)
         current = questions[self._qualify_idx - 1]
         if self._unclear_at_qualify == 0:
             self._unclear_at_qualify += 1
             return self._speak_new(current)
+        if _is_age_question(current):
+            return self._speak_new("Sorry — what age are you?")
         return self._speak_new("Sorry — could you say yes or no?")
 
     def _pitch_consent_question(self) -> str:
@@ -344,7 +507,7 @@ class ConversationEngine:
         turn = self._respond_offscript(utterance)
         if not turn or not self._pitch_confirmed or self._qualify_idx == 0:
             return turn
-        questions = self.script.qualifying_questions
+        questions = self._active_questions()
         current = questions[self._qualify_idx - 1]
         if current.strip().lower() not in turn.reply.strip().lower():
             self._queue_followup(current)
@@ -354,19 +517,124 @@ class ConversationEngine:
         answer = self._try_offscript(utterance)
         if not answer or answer == self._last_reply:
             return None
+        # Never leave the script for callback scheduling mid-pitch / pre-consent.
+        if (
+            (self.state == State.PITCH or (self.state == State.QUALIFY and not self._pitch_confirmed))
+            and _is_schedule_kb_reply(answer)
+        ):
+            return None
         if self.state == State.PITCH:
             self._pitch_kb_answers += 1
         elif self.state == State.QUALIFY and not self._pitch_confirmed:
             self._answered_kb_pre_consent = True
         return self._speak_new(answer)
 
+    def joined_pitch_reply_preview(self) -> str:
+        """Text spoken after greeting ack — does not mutate FSM state (for PCM pre-warm)."""
+        body, embedded = self._pitch_statement_and_first_question()
+        medicare = _looks_like_medicare_script(self.script)
+        questions = list(self.script.qualifying_questions)
+
+        if embedded:
+            short_ask = len(embedded.split()) <= 3
+            consent_ask = _is_consent_question(embedded) or short_ask
+            matches_first = bool(
+                questions
+                and (
+                    embedded.lower()[:28] in questions[0].lower()
+                    or questions[0].lower()[:28] in embedded.lower()
+                )
+            )
+            in_qualify = any(
+                embedded.lower()[:28] in q.lower() or q.lower()[:28] in embedded.lower()
+                for q in questions
+            )
+            if consent_ask or matches_first:
+                return body.strip()
+            if not in_qualify:
+                questions.insert(0, embedded)
+
+        questions = _ensure_part_a_first(questions, medicare=medicare)
+        if questions:
+            first = questions[0]
+            if not first.endswith("?"):
+                first = f"{first}?"
+            if first.lower() not in body.lower():
+                return f"{body.rstrip(' .!?')}. {first}".strip()
+            return (body if body else first).strip()
+        return body.strip()
+
+    def _pitch_statement_and_first_question(self) -> tuple[str, str]:
+        """Split pitch into spoken lead + optional trailing question from the pitch text."""
+        pitch = prepare_for_speech(self.script.pitch)
+        body = pitch
+        embedded = ""
+        if "?" in pitch:
+            candidate = self._pitch_consent_question()
+            if candidate and candidate.strip().lower() in pitch.lower():
+                embedded = candidate.strip()
+                pos = pitch.lower().rfind(embedded.lower())
+                if pos >= 0:
+                    stripped = pitch[:pos].strip().rstrip(".—-,; ")
+                    if stripped:
+                        body = stripped
+        if embedded and not embedded.endswith("?"):
+            embedded = f"{embedded}?"
+        return body or pitch, embedded
+
     def _deliver_pitch(self) -> Turn:
         self._pitch_kb_answers = 0
         self.state = State.QUALIFY
-        self._qualify_idx = 0
-        self._pitch_confirmed = False
         self._answered_kb_pre_consent = False
-        return self._speak_new(self.script.pitch)
+        self._consent_misses = 0
+        body, embedded = self._pitch_statement_and_first_question()
+        medicare = _looks_like_medicare_script(self.script)
+        questions = list(self.script.qualifying_questions)
+
+        if embedded:
+            short_ask = len(embedded.split()) <= 3
+            consent_ask = _is_consent_question(embedded) or short_ask
+            matches_first = bool(
+                questions
+                and (
+                    embedded.lower()[:28] in questions[0].lower()
+                    or questions[0].lower()[:28] in embedded.lower()
+                )
+            )
+            in_qualify = any(
+                embedded.lower()[:28] in q.lower() or q.lower()[:28] in embedded.lower()
+                for q in questions
+            )
+            if consent_ask or matches_first:
+                # "moment?" / pitch re-asks Q1 — wait for yes, then first qualify.
+                questions = _ensure_part_a_first(questions, medicare=medicare)
+                self._questions = questions
+                self._pitch_confirmed = False
+                self._qualify_idx = 0
+                self._queue_followup(embedded)
+                turn = self._speak_new(body)
+                self._last_reply = f"{body} {embedded}".strip()
+                return turn
+            if not in_qualify:
+                # Part A/B lived only in pitch — become real Q1.
+                questions.insert(0, embedded)
+
+        questions = _ensure_part_a_first(questions, medicare=medicare)
+        # Speak pitch lead + Part A/B (Q1) in ONE turn. Caller "yes" answers Part A
+        # and advances to age — bare yes must flush after playback (see pipeline).
+        self._questions = questions
+        self._pitch_confirmed = True
+        if questions:
+            first = questions[0]
+            if not first.endswith("?"):
+                first = f"{first}?"
+            self._qualify_idx = 1
+            if first.lower() not in body.lower():
+                lead = body.rstrip(" .!?")
+                return self._speak_new(f"{lead}. {first}".strip())
+            return self._speak_new(body if body else first)
+        self._qualify_idx = 0
+        return self._speak_new(body)
 
     def _objection_reply(self, utterance: str) -> str:
         if self.answer_offscript is not None:
@@ -390,32 +658,45 @@ class ConversationEngine:
             if self._negatives >= 2:
                 self.state = State.END
                 return Turn(self.script.not_interested_line, Action.HANGUP)
-            return self._speak_new(self._objection_reply(utterance))
+            reply = self._objection_reply(utterance)
+            turn = self._speak_new(reply)
+            # Soft no — re-ask the current qualify question (Part A/B, age, …).
+            if self.state == State.QUALIFY and self._qualify_idx > 0:
+                questions = self._active_questions()
+                current = questions[self._qualify_idx - 1]
+                if current.strip().lower() not in reply.lower():
+                    self._queue_followup(current)
+            elif self.state == State.QUALIFY and not self._pitch_confirmed:
+                question = self._pitch_consent_question()
+                if question and question.strip().lower() not in reply.lower():
+                    self._queue_followup(
+                        question if question.endswith("?") else f"{question}?"
+                    )
+            return turn
 
         is_question = intent == Intent.QUESTION or bool(self._kb_only_answer(utterance))
 
         if self.state == State.PITCH:
+            if not self._greeting_playback_done:
+                return Turn("", Action.SPEAK)
+            if _is_farewell_only(utterance):
+                return Turn("", Action.SPEAK)
             if is_question:
                 if self._pitch_kb_answers >= self._max_pitch_kb_answers:
                     return self._deliver_pitch()
                 turn = self._respond_offscript_pitch(utterance)
                 if turn:
                     return turn
-                return self._escalate()
+                # No KB hit — keep the script moving (do not escalate into consent).
+                return self._deliver_pitch()
             if _is_greeting_ack_only(utterance):
                 return self._deliver_pitch()
             return self._deliver_pitch()
 
         if self.state == State.QUALIFY:
             if not self._pitch_confirmed:
-                if intent == Intent.POSITIVE and _is_consent(utterance):
-                    self._pitch_confirmed = True
-                    self._consent_misses = 0
-                    self._answered_kb_pre_consent = False
-                    return self._next_qualifier()
-                if self._answered_kb_pre_consent and _matches_phrase(
-                    utterance, ("all right", "alright", "okay", "ok", "sure", "fine", "got it")
-                ):
+                # Any affirmative after the pitch counts as consent — thank you, yes, sure, etc.
+                if intent == Intent.POSITIVE or _is_consent(utterance):
                     self._pitch_confirmed = True
                     self._consent_misses = 0
                     self._answered_kb_pre_consent = False
@@ -425,6 +706,36 @@ class ConversationEngine:
                     if turn:
                         return turn
                 return self._escalate()
+
+            # Age numbers first — KB triggers like "I am" / "years old" must not loop.
+            if self._qualify_idx > 0:
+                current_q = self._active_questions()[self._qualify_idx - 1]
+                if _is_age_question(current_q):
+                    age_result = _age_qualify_result(utterance)
+                    if age_result == "yes":
+                        self._positives += 1
+                        return self._next_qualifier()
+                    if age_result == "no":
+                        return self._next_qualifier()
+                    # Bare "I am" / preamble — wait for the number, don't skip the question.
+                    u = utterance.strip().lower().rstrip(".!?")
+                    if u in {"i am", "im", "i m", "i'm"}:
+                        return self._escalate()
+                    # "okay" / "go ahead" are consent words — never skip age for them.
+                    return self._escalate()
+
+                if _is_decisions_question(current_q):
+                    # Stale age from the prior question must not advance decisions.
+                    if _extract_age_years(utterance) is not None:
+                        return self._escalate()
+                    if _has_qualify_negation(utterance):
+                        return self._escalate()
+
+                # Part A/B / yes-no qualifies: answer the script before any KB
+                # ("Yes, I have" must not hit "already have benefits").
+                if _is_qualify_yes(utterance):
+                    self._positives += 1
+                    return self._next_qualifier()
 
             if self._kb_only_answer(utterance):
                 turn = self._respond_offscript_qualify(utterance)
@@ -450,7 +761,7 @@ class ConversationEngine:
 
     def _next_qualifier(self) -> Turn:
         self._unclear_at_qualify = 0
-        questions = self.script.qualifying_questions
+        questions = self._active_questions()
         if self._qualify_idx < len(questions):
             q = questions[self._qualify_idx]
             self._qualify_idx += 1

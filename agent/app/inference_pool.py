@@ -33,6 +33,8 @@ class CacheWarmRequest(BaseModel):
     texts: list[str] = Field(default_factory=list)
     sample_rate: int = TELEPHONY_PIPELINE_RATE
     telephony: bool = False
+    # v2 audio library: load pre-recorded clips for this org before using the GPU.
+    org_id: str | None = None
 
 
 class _PoolState:
@@ -166,6 +168,45 @@ async def _synthesize_line(
         return pcm
 
 
+def _audio_library(org_id: str | None, *, sample_rate: int, telephony: bool):
+    """Audio library for this pool's voice (``None`` if disabled/unavailable)."""
+    try:
+        from .audio_library import library_for
+
+        return library_for(
+            org_id=org_id,
+            sample_rate=sample_rate,
+            telephony=telephony,
+            reference_path=_state.reference_path,
+        )
+    except Exception as exc:  # noqa: BLE001 — never block warm-up on the library
+        logger.warning(f"Audio library unavailable: {exc}")
+        return None
+
+
+def _load_from_library(library, texts: list[str]) -> dict[str, bytes]:
+    if library is None or not texts:
+        return {}
+    try:
+        return library.load(texts).cache
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Audio library load failed (recording on GPU instead): {exc}")
+        return {}
+
+
+def _save_to_library(library, recorded: dict[str, bytes]) -> int:
+    if library is None or not recorded:
+        return 0
+    saved = 0
+    for text, pcm in recorded.items():
+        try:
+            if library.save(text, pcm):
+                saved += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Audio library: could not save {text[:40]!r}: {exc}")
+    return saved
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     await asyncio.to_thread(_warm_models)
@@ -242,6 +283,24 @@ def build_app() -> FastAPI:
                 "skipped": len(body.texts),
             }
 
+        library = await asyncio.to_thread(
+            _audio_library,
+            body.org_id,
+            sample_rate=body.sample_rate,
+            telephony=body.telephony,
+        )
+        from_library = await asyncio.to_thread(_load_from_library, library, missing)
+        if from_library:
+            _state.pcm_cache.update(from_library)
+            missing = [t for t in missing if t not in _state.pcm_cache]
+            logger.info(f"Pool cache: {len(from_library)} line(s) from audio library")
+        if not missing:
+            return {
+                "warmed": 0,
+                "from_library": len(from_library),
+                "cache_size": len(_state.pcm_cache),
+            }
+
         async with _state.tts_lock:
             before = len(_state.pcm_cache)
 
@@ -259,8 +318,13 @@ def build_app() -> FastAPI:
             warmed = await asyncio.to_thread(_warm)
             _state.pcm_cache.update(warmed)
 
+        saved = await asyncio.to_thread(_save_to_library, library, warmed)
+        if saved:
+            logger.info(f"Audio library: saved {saved} new line(s)")
         return {
             "warmed": len(_state.pcm_cache) - before,
+            "from_library": len(from_library),
+            "saved_to_library": saved,
             "cache_size": len(_state.pcm_cache),
         }
 
