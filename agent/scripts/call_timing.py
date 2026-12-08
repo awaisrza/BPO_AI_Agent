@@ -42,21 +42,35 @@ def main() -> None:
     first = starts[-args.calls] if len(starts) >= args.calls else 0
     calls = lines[first:]
 
-    print(f"{'time':>12}  {'gap':>6}  event")
+    print(f"{'time':>12}  {'gap':>6}  event   (gap = caller stopped talking -> bot starts)")
+    stopped_at = None
     caller_at = None
     gaps: list[float] = []
+    stt_gaps: list[float] = []
     for at, msg in calls:
         gap = ""
+        if "caller stopped speaking" in msg:
+            stopped_at = at
+            continue
         if "CALLER:" in msg:
             caller_at = at
+            if stopped_at:
+                stt_gaps.append((at - stopped_at).total_seconds())
         elif caller_at and ("bot speak begin" in msg or "BOT (audio sent)" in msg):
-            seconds = (at - caller_at).total_seconds()
+            start = stopped_at or caller_at
+            seconds = (at - start).total_seconds()
             gaps.append(seconds)
             gap = f"{seconds:5.2f}s"
             caller_at = None
+            stopped_at = None
         if any(k in msg for k in ("CALLER:", "BOT:", "bot speak begin", "silent", "acoustic wait (",
                                   "Gemini interpret", "MEDIA READY", "transfer", "HANGUP", "idle")):
             print(f"{at.strftime('%H:%M:%S.%f')[:-3]:>12}  {gap:>6}  {msg[:110]}")
+    if stt_gaps:
+        print(
+            f"\nSpeech-to-text (caller stopped -> words ready): avg "
+            f"{sum(stt_gaps) / len(stt_gaps):.2f}s, max {max(stt_gaps):.2f}s"
+        )
     if gaps:
         print(
             f"\nBot response time after caller: avg {sum(gaps) / len(gaps):.2f}s, "

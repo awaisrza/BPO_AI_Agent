@@ -952,3 +952,43 @@ def test_rules_parse_and_align_with_questions():
     assert s.qualifying_questions == ["How old are you?", "Medicaid?"]
     assert [r.require for r in s.question_rules] == ["min_age", "any"]
     assert s.rule_for("how old are you").min_age == 65
+
+
+def test_dashboard_edits_reach_running_worker(monkeypatch):
+    """Workers load the script once; each call must pick up new rules/lines."""
+    import app.supabase_scripts as ss
+
+    script = ScriptConfig(greeting="Hi", pitch="P", qualifying_questions=["How old are you?"])
+    data = {
+        "greeting": "Hi",
+        "pitch": "P",
+        "qualifying_questions": ["How old are you?"],
+        "question_rules": [{"require": "min_age", "min_age": 65}],
+        "transfer_line": "Connecting you now.",
+    }
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return [{"script_json": data}]
+
+    class _Client:
+        def __init__(self, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+        def get(self, *_a, **_kw):
+            return _Resp()
+
+    monkeypatch.setattr(ss, "supabase_config", lambda: ("https://x", "k"))
+    monkeypatch.setattr(ss.httpx, "Client", _Client)
+    ss.refresh_transfer_settings(script, "c1")
+    assert script.rule_for("How old are you?").min_age == 65
+    assert script.transfer_line == "Connecting you now."

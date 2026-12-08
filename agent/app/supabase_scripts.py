@@ -200,6 +200,32 @@ def refresh_transfer_settings(script: ScriptConfig, campaign_id: str | None) -> 
             logger.info(f"Campaign {field} updated: {getattr(script, field)!r} -> {value!r}")
         setattr(script, field, value or None)
 
+    # Everything else the dashboard edits (questions, required answers, lines,
+    # knowledge base) — workers outlive dashboard saves, so apply them per call.
+    if not data.get("greeting") or not data.get("pitch"):
+        return
+    try:
+        fresh = ScriptConfig.from_script_json(data)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Script refresh skipped (bad script_json): {exc}")
+        return
+    changed = []
+    for field in ScriptConfig.model_fields:
+        if field in _TRANSFER_FIELDS:
+            continue
+        new_value = getattr(fresh, field)
+        if getattr(script, field) != new_value:
+            setattr(script, field, new_value)
+            changed.append(field)
+    if changed:
+        logger.info(f"Campaign script refreshed for this call: {', '.join(changed)}")
+        try:
+            from .call_trace import trace_call
+
+            trace_call(f"=== script refreshed from dashboard: {', '.join(changed)} ===")
+        except Exception:
+            pass
+
 
 def load_script_for_bot(bot_id: str) -> tuple[ScriptConfig, str]:
     """Load script via bot → assigned campaign. Returns (script, vicidial_agent_user)."""

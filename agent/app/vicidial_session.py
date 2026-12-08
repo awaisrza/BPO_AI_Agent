@@ -414,9 +414,15 @@ async def _run_vicidial_call_locked(websocket, ctx: BotRunContext) -> None:
 
         from .supabase_scripts import refresh_transfer_settings
 
-        asyncio.get_running_loop().run_in_executor(
-            None, refresh_transfer_settings, ctx.script, ctx.campaign_id
-        )
+        # Pick up dashboard edits (closer, questions, required answers, lines) before
+        # the conversation starts. Bounded so a slow Supabase can't delay the greeting.
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(refresh_transfer_settings, ctx.script, ctx.campaign_id),
+                timeout=1.5,
+            )
+        except asyncio.TimeoutError:
+            _event("=== script refresh slow — using values loaded at startup ===")
 
         vici = ctx.vicidial_client()
         build_started = time.monotonic()

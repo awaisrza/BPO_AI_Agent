@@ -1759,7 +1759,13 @@ class FronterProcessor(FrameProcessor):  # type: ignore[misc]
             self._caller_speaking = True
             self._caller_voice_at = time.monotonic()
         elif name in ("VADUserStoppedSpeakingFrame", "InterimTranscriptionFrame", "TranscriptionFrame"):
-            self._caller_speaking = False if name == "VADUserStoppedSpeakingFrame" else self._caller_speaking
+            if name == "VADUserStoppedSpeakingFrame":
+                self._caller_speaking = False
+                if self._telephony:
+                    from .call_trace import trace_call
+
+                    # Marks the real end of the caller's speech (call_timing.py measures from here).
+                    trace_call("=== caller stopped speaking ===")
             self._caller_voice_at = time.monotonic()
 
         if isinstance(frame, StartFrame):
