@@ -1114,9 +1114,15 @@ export function CampaignEditorForm({ id }: { id: string }) {
                       {closersError}
                     </p>
                   )}
-                  {!closersLoading && !closersError && closers.length === 0 && (
+                  {!closersLoading &&
+                    !closersError &&
+                    closers.filter((c) => !botAgentUsers.includes(c.user)).length === 0 && (
                     <p className="text-caption text-foreground-muted">
-                      No closers logged in. Ask them to log into ViciDial, then Refresh.
+                      {closers.length > 0
+                        ? `No human closers logged in. Only AI bot users are logged into ViciDial (${closers
+                            .map((c) => c.user)
+                            .join(", ")}). Log a closer in with their own ViciDial user, then Refresh.`
+                        : "No closers logged in. Ask them to log into ViciDial, then Refresh."}
                     </p>
                   )}
                   {transferCloserUser && (
