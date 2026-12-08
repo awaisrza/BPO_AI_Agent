@@ -177,9 +177,9 @@ export function LeadsPageClient() {
         const supabase = createClient();
         const { data, error: qErr } = await supabase
           .from("campaigns")
-          .select("id, name, vicidial_campaign_id, updated_at")
+          .select("id, name, vicidial_campaign_id")
           .not("vicidial_campaign_id", "is", null)
-          .order("updated_at", { ascending: false });
+          .order("name", { ascending: true });
         if (qErr) throw qErr;
         if (cancelled) return;
         const options = (data ?? [])
@@ -205,7 +205,11 @@ export function LeadsPageClient() {
         }
       } catch (err) {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : "Could not load campaigns.");
+          const message =
+            err && typeof err === "object" && "message" in err
+              ? String((err as { message: unknown }).message)
+              : "";
+          setError(message ? `Could not load campaigns: ${message}` : "Could not load campaigns.");
           setLoading(false);
         }
       } finally {

@@ -14,7 +14,7 @@ async function defaultVicidialCampaignId(supabase: SessionSupabase, orgId: strin
     .select("vicidial_campaign_id")
     .eq("org_id", orgId)
     .not("vicidial_campaign_id", "is", null)
-    .order("updated_at", { ascending: false })
+    .order("name", { ascending: true })
     .limit(1)
     .maybeSingle();
   return (
