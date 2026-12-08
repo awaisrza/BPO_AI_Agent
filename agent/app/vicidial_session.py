@@ -189,7 +189,9 @@ def _call_data_dict(call_data: Any) -> dict[str, Any]:
 
 
 def _event(msg: str) -> None:
-    line = msg.rstrip() + "\n"
+    from .call_trace import _stamp
+
+    line = f"{_stamp()} {msg.rstrip()}\n"
     try:
         with _CRASH_LOG.open("a", encoding="utf-8") as fh:
             fh.write(line)
@@ -309,6 +311,7 @@ async def _run_vicidial_call_locked(websocket, ctx: BotRunContext) -> None:
     session_key: str | None = None
     shutdown: _CallShutdown | None = None
     idle_watchdog_task: asyncio.Task | None = None
+    silence_watchdog_task: asyncio.Task | None = None
     greeting_watchdog_task: asyncio.Task | None = None
     greeting_kick_task: asyncio.Task | None = None
     call_id_poll_task: asyncio.Task | None = None
@@ -485,6 +488,20 @@ async def _run_vicidial_call_locked(websocket, ctx: BotRunContext) -> None:
             except asyncio.CancelledError:
                 pass
 
+        async def _silence_watchdog() -> None:
+            """Re-ask once if the caller goes quiet after a question, then end politely."""
+            try:
+                while True:
+                    await asyncio.sleep(0.5)
+                    if shutdown.done or fronter is None:
+                        return
+                    try:
+                        await fronter.maybe_reprompt_silence()
+                    except Exception as exc:  # noqa: BLE001 — never kill the call
+                        logger.warning(f"Silence reprompt check failed: {exc}")
+            except asyncio.CancelledError:
+                pass
+
         media_ready_at: float | None = None
 
         async def _greeting_startup_watchdog() -> None:
@@ -640,6 +657,7 @@ async def _run_vicidial_call_locked(websocket, ctx: BotRunContext) -> None:
         runner = WorkerRunner(handle_sigint=False)
         await runner.add_workers(worker)
         idle_watchdog_task = asyncio.create_task(_idle_watchdog())
+        silence_watchdog_task = asyncio.create_task(_silence_watchdog())
         greeting_watchdog_task = asyncio.create_task(_greeting_startup_watchdog())
         _event("=== pipeline worker running ===")
 
@@ -672,6 +690,8 @@ async def _run_vicidial_call_locked(websocket, ctx: BotRunContext) -> None:
     finally:
         if idle_watchdog_task is not None:
             idle_watchdog_task.cancel()
+        if silence_watchdog_task is not None:
+            silence_watchdog_task.cancel()
         if greeting_watchdog_task is not None:
             greeting_watchdog_task.cancel()
         if greeting_kick_task is not None:

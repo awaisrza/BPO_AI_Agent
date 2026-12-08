@@ -165,7 +165,12 @@ def synthesize_pcm_sync(
             norm_loudness=settings.chatterbox_norm_loudness,
         )
     pcm = _tensor_to_pcm16(wav, int(model.sr), sample_rate)
-    return enhance_for_telephony(pcm) if telephony else pcm
+    if not telephony:
+        return pcm
+    from .voice_tuning import tune_for_phone
+
+    # Brisker pace + no dead air inside the line (TELEPHONY_SPEECH_RATE / _MAX_PAUSE_MS).
+    return enhance_for_telephony(tune_for_phone(pcm, sample_rate))
 
 
 def warm_chatterbox_cache_sync(

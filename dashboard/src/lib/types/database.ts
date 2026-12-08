@@ -6,11 +6,24 @@ export type KnowledgeEntry = {
   answer: string;
 };
 
+/** What answer a qualifying question needs. Mirrors agent/app/config.py QuestionRule. */
+export type QuestionRule = {
+  require: "any" | "yes" | "no" | "min_age" | "max_age";
+  min_age?: number | null;
+  max_age?: number | null;
+  /** "end": end the call as soon as it fails. "continue": ask the rest, then don't transfer. */
+  on_fail?: "end" | "continue";
+};
+
 export type ScriptJson = {
   label?: string;
   greeting: string;
   pitch: string;
   qualifying_questions: string[];
+  /** Same order as qualifying_questions. */
+  question_rules?: QuestionRule[];
+  /** Spoken when a required answer fails. */
+  disqualified_line?: string;
   transfer_line: string;
   not_interested_line: string;
   transfer_preset: string;

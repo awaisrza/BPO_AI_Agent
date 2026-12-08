@@ -296,7 +296,7 @@ def engine_expects_yes_no_qualify_answer(engine: ConversationEngine) -> bool:
         return False
     current = engine._active_questions()[engine._qualify_idx - 1]
     # After "Are you 65 or older?" the age question is answered with yes/no too.
-    return not _is_age_question(current) or engine._age_fallback_asked
+    return not engine._is_age_like(current) or engine._age_fallback_asked
 
 
 def should_telephony_barge_in(text: str, engine: ConversationEngine) -> bool:
@@ -372,6 +372,9 @@ class FronterProcessor(FrameProcessor):  # type: ignore[misc]
         self._pitch_pcm_ready = asyncio.Event()
         self._prefetch_lock = asyncio.Lock()
         self._caller_handle_lock = asyncio.Lock()
+        # Caller voice activity (VAD/interim STT) — the silence reprompt waits on it.
+        self._caller_speaking = False
+        self._caller_voice_at = 0.0
         self._long_direct_playback_active = False
 
     def _bot_reference_text(self) -> str:
@@ -1486,6 +1489,46 @@ class FronterProcessor(FrameProcessor):  # type: ignore[misc]
                 return
 
         turn = self._engine.handle(text)
+        await self._deliver_turn(turn, text)
+
+    async def maybe_reprompt_silence(self) -> None:
+        """Called every ~0.5s on phone calls: re-ask after the caller stays silent.
+
+        Waits TELEPHONY_SILENCE_REPROMPT_S (default 7s) after the bot finishes a
+        question with no caller voice, then "Are you still there? <question>".
+        A second silence ends the call politely (status NA). 0 disables.
+        """
+        try:
+            wait_s = float(os.getenv("TELEPHONY_SILENCE_REPROMPT_S", "7") or "7")
+        except ValueError:
+            wait_s = 7.0
+        if wait_s <= 0 or not self._telephony or not self._opened:
+            return
+        if self._greeting_playing or self._transfer_started:
+            return
+        if not self._engine.waiting_for_answer() or not self._call.can_accept_caller():
+            return
+        if self._caller_speaking or self._pending_caller_texts or self._caller_buffer.strip():
+            return
+        if self._caller_handle_lock.locked():
+            return
+        quiet_since = max(self.last_activity_monotonic, self._caller_voice_at)
+        quiet_for = time.monotonic() - quiet_since
+        if quiet_for < wait_s:
+            return
+        async with self._caller_handle_lock:
+            if not self._call.can_accept_caller() or self._caller_buffer.strip():
+                return
+            from .call_trace import trace_call
+
+            trace_call(f"=== caller silent {quiet_for:.1f}s after question — re-asking ===")
+            self._call.close_user_turn()
+            self._call.on_processing()
+            turn = self._engine.handle_silence()
+            await self._deliver_turn(turn, "(silence)")
+
+    async def _deliver_turn(self, turn: Turn, text: str) -> None:
+        """Speak an FSM turn and carry out its action (transfer / hangup)."""
         if not (turn.reply or "").strip() and turn.action == Action.SPEAK:
             if self._telephony:
                 from .call_trace import trace_call
@@ -1710,6 +1753,15 @@ class FronterProcessor(FrameProcessor):  # type: ignore[misc]
         if isinstance(frame, (InputAudioRawFrame, AudioRawFrame)):
             return
 
+        # Track caller voice so the silence reprompt never talks over them.
+        name = type(frame).__name__
+        if name == "VADUserStartedSpeakingFrame":
+            self._caller_speaking = True
+            self._caller_voice_at = time.monotonic()
+        elif name in ("VADUserStoppedSpeakingFrame", "InterimTranscriptionFrame", "TranscriptionFrame"):
+            self._caller_speaking = False if name == "VADUserStoppedSpeakingFrame" else self._caller_speaking
+            self._caller_voice_at = time.monotonic()
+
         if isinstance(frame, StartFrame):
             # ViciDial plays greeting via direct bulk PCM — pipeline TTS here overlaps
             # with that path and callers hear greeting + pitch at once.
@@ -1932,10 +1984,24 @@ def _script_cache_lines(script: ScriptConfig, *, telephony: bool = False) -> lis
                 lines.append(body)
         lines.append(consent_q if consent_q.endswith("?") else f"{consent_q}?")
     lines.extend([script.transfer_line, script.not_interested_line, script.dnc_line])
-    from .conversation import _AGE_FALLBACK_QUESTION, _AGE_FALLBACK_RETRY, _is_age_question as _is_age_q
+    lines.append(script.disqualified_line)
+    # Yes/no age fallbacks ("Are you 65 or older?" — threshold from the question's rule).
+    age_fallbacks = [
+        engine._age_fallback_question(q) for q in questions if engine._is_age_like(q)
+    ]
+    for q in questions:
+        if engine._is_age_like(q):
+            lines.extend([engine._age_fallback_question(q), engine._age_fallback_retry(q)])
+    if telephony:
+        # Silence reprompts ("Are you still there? <question>") and the no-answer exit.
+        from .conversation import _STILL_THERE
 
-    if any(_is_age_q(q) for q in questions):
-        lines.extend([_AGE_FALLBACK_QUESTION, _AGE_FALLBACK_RETRY])
+        reprompt_qs = [*questions, consent_q, *age_fallbacks]
+        for q in reprompt_qs:
+            q = (q or "").strip()
+            if q:
+                lines.append(f"{_STILL_THERE} {q if q.endswith('?') else q + '?'}")
+        lines.append(script.no_answer_line)
     for entry in script.knowledge_base:
         answer = prepare_for_speech(entry.answer)
         if not answer:

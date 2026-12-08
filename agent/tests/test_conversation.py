@@ -856,9 +856,99 @@ def test_gemini_interpretation_parsing():
 def test_new_lines_are_pre_recorded():
     from app.conversation import _AGE_FALLBACK_QUESTION
     from app.pipeline import _script_cache_lines
+
     from app.speech_renderer import prepare_for_speech
 
     e = _medicare_engine()
     lines = set(_script_cache_lines(e.script, telephony=True))
     assert prepare_for_speech(_AGE_FALLBACK_QUESTION) in lines
     assert any("off our list" in line for line in lines)
+
+
+# --- Per-question required answers (dashboard rules) ---------------------------
+
+def _ruled_engine(rules, questions=None, **kw):
+    data = {
+        "greeting": "Hi.",
+        "pitch": "Medicare check. Do you have Medicare Part A and Part B?",
+        "qualifying_questions": questions or ["How old are you?", "Are you on Medicaid?"],
+        "question_rules": rules,
+    }
+    e = ConversationEngine(script=ScriptConfig.from_script_json(data), **kw)
+    e.open()
+    e.handle("I'm fine.")          # pitch + Part A/B (no rule) asked
+    return e
+
+
+def test_min_age_rule_ends_call_when_under():
+    e = _ruled_engine([{"require": "min_age", "min_age": 65}, {}])
+    e.handle("yes I do")            # Part A/B -> age
+    turn = e.handle("I'm 58")
+    assert turn.action == Action.HANGUP
+    assert "isn't a fit" in turn.reply
+    assert turn.disposition == "NI"
+
+
+def test_min_age_rule_passes_and_continues():
+    e = _ruled_engine([{"require": "min_age", "min_age": 65}, {}])
+    e.handle("yes I do")
+    turn = e.handle("seventy two")
+    assert "Medicaid" in turn.reply
+
+
+def test_min_age_fallback_uses_custom_threshold():
+    e = _ruled_engine([{"require": "min_age", "min_age": 70}, {}])
+    e.handle("yes I do")
+    assert e.handle("hmm").reply == "Are you 70 or older?"
+    turn = e.handle("No.")
+    assert turn.action == Action.HANGUP      # under 70, on_fail=end
+
+
+def test_required_no_rule():
+    e = _ruled_engine([{}, {"require": "no"}])
+    e.handle("yes I do")
+    e.handle("I'm 70")
+    turn = e.handle("yes")                  # on Medicaid -> fails "must be no"
+    assert turn.action == Action.HANGUP
+
+
+def test_continue_on_fail_finishes_questions_then_no_transfer():
+    e = _ruled_engine([{"require": "min_age", "min_age": 65, "on_fail": "continue"}, {}])
+    e.handle("yes I do")
+    turn = e.handle("I'm 50")
+    assert "Medicaid" in turn.reply          # kept going
+    turn = e.handle("no")
+    assert turn.action == Action.HANGUP      # rule failed earlier -> no transfer
+
+
+def test_strict_rules_replace_majority_rule():
+    # Without rules, 1 yes of 3 would not qualify; with rules all passing it transfers.
+    e = _ruled_engine([{"require": "min_age", "min_age": 65}, {"require": "no"}])
+    e.handle("no thanks")                   # soft rebuttal on Part A
+    e.handle("yes I do")
+    e.handle("I'm 80")
+    turn = e.handle("no")
+    assert turn.action == Action.TRANSFER
+
+
+def test_unclear_answer_never_fails_a_rule():
+    e = _ruled_engine([{"require": "min_age", "min_age": 65}, {}])
+    e.handle("yes I do")
+    e.handle("hmm")                         # -> 65 or older?
+    e.handle("hmm")                         # retry
+    turn = e.handle("hmm")                  # give up -> Part A was yes -> closer
+    assert turn.action == Action.TRANSFER
+
+
+def test_rules_parse_and_align_with_questions():
+    s = ScriptConfig.from_script_json(
+        {
+            "greeting": "g",
+            "pitch": "p",
+            "qualifying_questions": ["How old are you?", " ", "Medicaid?"],
+            "question_rules": [{"require": "min_age", "min_age": "65"}, {}, {"require": "bogus"}],
+        }
+    )
+    assert s.qualifying_questions == ["How old are you?", "Medicaid?"]
+    assert [r.require for r in s.question_rules] == ["min_age", "any"]
+    assert s.rule_for("how old are you").min_age == 65

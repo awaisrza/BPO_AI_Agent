@@ -26,7 +26,13 @@ import type { VicidialCampaignOption } from "@/lib/vicidial/campaigns";
 import { normalizeVicidialCampaignId } from "@/lib/vicidial/campaigns";
 import type { VicidialCloser } from "@/lib/vicidial/closers";
 import { createClient, isSupabaseConfigured, supabaseConfigHelp } from "@/lib/supabase/client";
-import type { CampaignRow, CampaignStatus, KnowledgeEntry, ScriptJson } from "@/lib/types/database";
+import type {
+  CampaignRow,
+  CampaignStatus,
+  KnowledgeEntry,
+  QuestionRule,
+  ScriptJson,
+} from "@/lib/types/database";
 import { DEFAULT_KNOWLEDGE_BASE } from "@/lib/types/database";
 import { readJsonResponse } from "@/lib/fetch-json";
 import { formatSupabaseError } from "@/lib/errors";
@@ -106,6 +112,7 @@ export function CampaignEditorForm({ id }: { id: string }) {
   const [greeting, setGreeting] = useState("");
   const [pitch, setPitch] = useState("");
   const [questions, setQuestions] = useState<string[]>([]);
+  const [questionRules, setQuestionRules] = useState<QuestionRule[]>([]);
   const [transferPreset, setTransferPreset] = useState("closers-01");
   const [transferCloserUser, setTransferCloserUser] = useState("");
   const [transferCloserName, setTransferCloserName] = useState("");
@@ -202,6 +209,11 @@ export function CampaignEditorForm({ id }: { id: string }) {
         setGreeting(script.greeting);
         setPitch(script.pitch);
         setQuestions(script.qualifying_questions ?? []);
+        setQuestionRules(
+          (script.qualifying_questions ?? []).map(
+            (_, i) => script.question_rules?.[i] ?? { require: "any", on_fail: "end" },
+          ),
+        );
         setTransferLine(script.transfer_line);
         setNotInterestedLine(script.not_interested_line);
         setTransferPreset(script.transfer_preset ?? "closers-01");
@@ -311,6 +323,20 @@ export function CampaignEditorForm({ id }: { id: string }) {
 
   function addQuestion() {
     setQuestions((prev) => [...prev, ""]);
+    setQuestionRules((prev) => [...prev, { require: "any", on_fail: "end" }]);
+    setSaved(false);
+  }
+
+  function updateQuestionRule(index: number, patch: Partial<QuestionRule>) {
+    setQuestionRules((prev) => {
+      const next = [...prev];
+      while (next.length <= index) next.push({ require: "any", on_fail: "end" });
+      const merged = { ...next[index], ...patch };
+      if (patch.require === "min_age" && !merged.min_age) merged.min_age = 65;
+      if (patch.require === "max_age" && !merged.max_age) merged.max_age = 80;
+      next[index] = merged;
+      return next;
+    });
     setSaved(false);
   }
 
@@ -321,6 +347,7 @@ export function CampaignEditorForm({ id }: { id: string }) {
 
   function removeQuestion(index: number) {
     setQuestions((prev) => prev.filter((_, i) => i !== index));
+    setQuestionRules((prev) => prev.filter((_, i) => i !== index));
     setSaved(false);
   }
 
@@ -531,6 +558,11 @@ export function CampaignEditorForm({ id }: { id: string }) {
         greeting,
         pitch,
         qualifying_questions: questions.map((q) => q.trim()).filter(Boolean),
+        // Keep rules aligned with the (filtered) questions.
+        question_rules: questions
+          .map((q, i) => ({ q: q.trim(), rule: questionRules[i] ?? { require: "any" as const } }))
+          .filter(({ q }) => Boolean(q))
+          .map(({ rule }) => cleanRule(rule)),
         transfer_line: transferLine,
         not_interested_line: notInterestedLine,
         transfer_preset: transferPreset,
@@ -918,7 +950,8 @@ export function CampaignEditorForm({ id }: { id: string }) {
                           Qualifying questions
                         </p>
                         <p className="text-2xs text-foreground-faint">
-                          Asked one at a time after the pitch
+                          Asked one at a time after the pitch. Set a required answer to
+                          only transfer callers your closers want (e.g. 65+).
                         </p>
                       </div>
                       <Button type="button" variant="secondary" size="sm" onClick={addQuestion}>
@@ -946,12 +979,18 @@ export function CampaignEditorForm({ id }: { id: string }) {
                           <span className="mt-2 shrink-0 font-mono text-xs text-foreground-faint">
                             Q{index + 1}
                           </span>
-                          <Input
-                            value={q}
-                            onChange={(e) => updateQuestion(index, e.target.value)}
-                            placeholder="e.g. Do you currently have Medicare Part A and B?"
-                            className="flex-1 border-transparent bg-transparent px-0 focus:border-surface-border focus:bg-surface-overlay"
-                          />
+                          <div className="min-w-0 flex-1 space-y-2">
+                            <Input
+                              value={q}
+                              onChange={(e) => updateQuestion(index, e.target.value)}
+                              placeholder="e.g. Do you currently have Medicare Part A and B?"
+                              className="border-transparent bg-transparent px-0 focus:border-surface-border focus:bg-surface-overlay"
+                            />
+                            <QuestionRuleEditor
+                              rule={questionRules[index] ?? { require: "any", on_fail: "end" }}
+                              onChange={(patch) => updateQuestionRule(index, patch)}
+                            />
+                          </div>
                           <Button
                             type="button"
                             variant="ghost"
@@ -1310,6 +1349,85 @@ function OverviewTile({
       >
         {value}
       </p>
+    </div>
+  );
+}
+
+
+function cleanRule(rule: QuestionRule): QuestionRule {
+  const out: QuestionRule = { require: rule.require ?? "any", on_fail: rule.on_fail ?? "end" };
+  if (out.require === "min_age") out.min_age = clampAge(rule.min_age ?? 65);
+  if (out.require === "max_age") out.max_age = clampAge(rule.max_age ?? 80);
+  return out;
+}
+
+function clampAge(value: number): number {
+  if (!Number.isFinite(value)) return 65;
+  return Math.min(120, Math.max(18, Math.round(value)));
+}
+
+const RULE_LABELS: Record<QuestionRule["require"], string> = {
+  any: "Any answer",
+  yes: "Must answer Yes",
+  no: "Must answer No",
+  min_age: "Age at least…",
+  max_age: "Age at most…",
+};
+
+/** "Required answer" controls under each qualifying question. */
+function QuestionRuleEditor({
+  rule,
+  onChange,
+}: {
+  rule: QuestionRule;
+  onChange: (patch: Partial<QuestionRule>) => void;
+}) {
+  const strict = rule.require !== "any";
+  const isAge = rule.require === "min_age" || rule.require === "max_age";
+  const ageValue = rule.require === "max_age" ? rule.max_age ?? 80 : rule.min_age ?? 65;
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-caption text-foreground-muted">
+      <span>Required answer</span>
+      <Select
+        value={rule.require}
+        onChange={(e) => onChange({ require: e.target.value as QuestionRule["require"] })}
+        className="h-8 w-auto text-caption"
+        aria-label="Required answer"
+      >
+        {(Object.keys(RULE_LABELS) as QuestionRule["require"][]).map((key) => (
+          <option key={key} value={key}>
+            {RULE_LABELS[key]}
+          </option>
+        ))}
+      </Select>
+      {isAge && (
+        <Input
+          type="number"
+          min={18}
+          max={120}
+          value={ageValue}
+          onChange={(e) => {
+            const value = clampAge(Number(e.target.value));
+            onChange(rule.require === "max_age" ? { max_age: value } : { min_age: value });
+          }}
+          className="h-8 w-20 text-caption"
+          aria-label="Age"
+        />
+      )}
+      {strict && (
+        <>
+          <span>if not met</span>
+          <Select
+            value={rule.on_fail ?? "end"}
+            onChange={(e) => onChange({ on_fail: e.target.value as "end" | "continue" })}
+            className="h-8 w-auto text-caption"
+            aria-label="If not met"
+          >
+            <option value="end">End the call politely</option>
+            <option value="continue">Finish questions, don&apos;t transfer</option>
+          </Select>
+        </>
+      )}
     </div>
   );
 }

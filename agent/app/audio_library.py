@@ -66,6 +66,8 @@ class VoiceProfile:
     norm_loudness: bool
     engine: str = ENGINE
     render_version: str = RENDER_VERSION
+    # Phone pace / pause settings (app.voice_tuning); "" for non-telephony audio.
+    tuning: str = ""
 
     def fingerprint(self) -> str:
         return "|".join(
@@ -78,6 +80,7 @@ class VoiceProfile:
                 f"{self.exaggeration:.3f}",
                 f"{self.cfg_weight:.3f}",
                 "norm" if self.norm_loudness else "raw",
+                *([self.tuning] if self.tuning else []),
             ]
         )
 
@@ -111,7 +114,10 @@ def voice_profile_from_settings(
     else:
         exaggeration = settings.chatterbox_exaggeration
         cfg_weight = settings.chatterbox_cfg_weight
+    from .voice_tuning import tuning_fingerprint
+
     return VoiceProfile(
+        tuning=tuning_fingerprint() if telephony else "",
         voice_id=voice_id_for_reference(reference_path),
         sample_rate=sample_rate,
         telephony=telephony,

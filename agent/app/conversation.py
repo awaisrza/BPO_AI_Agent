@@ -183,6 +183,7 @@ _BUSY = (
 )
 _BARE_NO = {"no", "nope", "nah", "no no", "no sir", "no ma'am", "no maam", "not really"}
 _NEGATIVE = (*_OPT_OUT, *_FIRM_NO, *_BUSY, "no", "nope", "nah")
+_STILL_THERE = "Are you still there?"
 _AGE_FALLBACK_QUESTION = "Are you 65 or older?"
 _AGE_FALLBACK_RETRY = "Sorry — are you 65 or older? Just yes or no is fine."
 _QUESTION_MARKERS = (
@@ -473,6 +474,8 @@ class ConversationEngine:
     _consent_misses: int = 0
     _unclear_at_qualify: int = 0
     _age_fallback_asked: bool = False
+    _silence_prompts: int = 0
+    _failed_rules: int = 0
     _answered_kb_pre_consent: bool = False
     _pending_followup: str = ""
     # Telephony: False until direct greeting PCM finishes — blocks pitch on echo STT.
@@ -560,21 +563,24 @@ class ConversationEngine:
         misses = self._unclear_at_qualify
         if misses > self.max_question_retries:
             return self._give_up_on_question()
-        if _is_age_question(current):
+        if self._is_age_like(current):
             # Spoken numbers are the hardest thing for phone STT — switch to yes/no.
             if not self._age_fallback_asked:
                 self._age_fallback_asked = True
-                return self._speak_new(_AGE_FALLBACK_QUESTION)
-            return self._speak_new(_AGE_FALLBACK_RETRY)
+                return self._speak_new(self._age_fallback_question(current))
+            return self._speak_new(self._age_fallback_retry(current))
         if misses == 1:
             return self._speak_new(current)
         return self._speak_new("Sorry — could you say yes or no?")
 
     def _give_up_on_question(self) -> Turn:
-        """Retries used up: hand a likely lead to a human, otherwise move on."""
+        """Retries used up: hand a likely lead to a human, otherwise move on.
+
+        An unclear answer never fails a required-answer rule — the closer checks it.
+        """
         self._unclear_at_qualify = 0
         self._age_fallback_asked = False
-        if self._positives > 0:
+        if self._positives > 0 and self._failed_rules == 0:
             # Already said yes to something (e.g. Part A/B) — a closer sorts out the rest.
             self.state = State.TRANSFER
             return Turn(self.script.transfer_line, Action.TRANSFER)
@@ -588,9 +594,69 @@ class ConversationEngine:
 
     def _effective_question(self) -> str:
         current = self._current_question()
-        if current and _is_age_question(current) and self._age_fallback_asked:
-            return _AGE_FALLBACK_QUESTION
+        if current and self._is_age_like(current) and self._age_fallback_asked:
+            return self._age_fallback_question(current)
         return current
+
+    # --- per-question rules (dashboard "Required answer") ----------------------
+    def _rule(self, question: str | None = None):
+        return self.script.rule_for(question if question is not None else self._current_question())
+
+    def _is_age_like(self, question: str) -> bool:
+        rule = self._rule(question)
+        return _is_age_question(question) or bool(rule and rule.is_age)
+
+    def _age_threshold(self, question: str) -> int:
+        rule = self._rule(question)
+        if rule and rule.require == "min_age" and rule.min_age:
+            return rule.min_age
+        if rule and rule.require == "max_age" and rule.max_age:
+            return rule.max_age
+        return 65
+
+    def _age_fallback_question(self, question: str) -> str:
+        rule = self._rule(question)
+        n = self._age_threshold(question)
+        if rule and rule.require == "max_age":
+            return f"Are you {n} or younger?"
+        return f"Are you {n} or older?"
+
+    def _age_fallback_retry(self, question: str) -> str:
+        return f"Sorry — {self._age_fallback_question(question).lower()} Just yes or no is fine."
+
+    def _answered(self, kind: str, age: int | None = None) -> Turn:
+        """Record the answer to the current question, apply its rule, move on.
+
+        kind: "yes" | "no" | "age". For age questions answered via the yes/no
+        fallback ("Are you 65 or older?") pass "yes"/"no".
+        """
+        question = self._current_question()
+        rule = self._rule(question)
+        threshold = self._age_threshold(question) if question else 65
+        if kind == "age" and age is not None:
+            if rule and rule.require == "max_age":
+                passed = age <= threshold
+            else:
+                passed = age >= threshold
+        elif rule and rule.is_age:
+            passed = kind == "yes"  # yes/no to "Are you N or older/younger?"
+        elif rule and rule.require == "no":
+            passed = kind == "no"
+        elif rule and rule.require == "yes":
+            passed = kind == "yes"
+        elif question and self._is_age_like(question):
+            passed = kind == "yes"
+        else:
+            passed = kind == "yes"
+
+        if passed:
+            self._positives += 1
+        if rule and rule.is_strict and not passed:
+            self._failed_rules += 1
+            if rule.on_fail == "end":
+                self.state = State.END
+                return Turn(self.script.disqualified_line, Action.HANGUP)
+        return self._next_qualifier()
 
     def _interpret(self, utterance: str) -> Turn | None:
         """Ask the model to read an unclear qualify answer. None = still unclear."""
@@ -607,21 +673,14 @@ class ConversationEngine:
         age = result.get("age")
         if answer == "opt_out":
             return self._opt_out()
-        if _is_age_question(self._current_question()):
+        if self._is_age_like(self._current_question()):
             if isinstance(age, (int, float)) and 18 <= int(age) <= 120:
-                if int(age) >= 65:
-                    self._positives += 1
-                return self._next_qualifier()
+                return self._answered("age", int(age))
             if self._age_fallback_asked and answer in ("yes", "no"):
-                if answer == "yes":
-                    self._positives += 1
-                return self._next_qualifier()
+                return self._answered(answer)
             return None
-        if answer == "yes":
-            self._positives += 1
-            return self._next_qualifier()
-        if answer == "no":
-            return self._next_qualifier()
+        if answer in ("yes", "no"):
+            return self._answered(answer)
         return None
 
     def _opt_out(self) -> Turn:
@@ -818,7 +877,34 @@ class ConversationEngine:
         self.state = State.PITCH
         return self._speak_new(self.script.greeting)
 
+    def waiting_for_answer(self) -> bool:
+        """True when the bot has asked something and the caller owes a reply."""
+        return self.state == State.QUALIFY
+
+    def silence_prompt_text(self) -> str:
+        """What we re-ask after silence: the open question (or consent), prefixed."""
+        question = self._effective_question()
+        if not question and self.state == State.QUALIFY and not self._pitch_confirmed:
+            question = self._pitch_consent_question()
+        question = (question or "").strip()
+        if question and not question.endswith("?"):
+            question = f"{question}?"
+        return f"{_STILL_THERE} {question}".strip()
+
+    def handle_silence(self) -> Turn:
+        """Caller said nothing for a while after a question.
+
+        First time: gently check they're there and repeat the question.
+        Second time: end politely so the lead can be called back (status NA).
+        """
+        self._silence_prompts += 1
+        if self._silence_prompts == 1:
+            return self._speak_new(self.silence_prompt_text())
+        self.state = State.END
+        return Turn(self.script.no_answer_line, Action.HANGUP, disposition="NA")
+
     def handle(self, utterance: str) -> Turn:
+        self._silence_prompts = 0
         if _is_opt_out(utterance):
             return self._opt_out()
 
@@ -828,9 +914,9 @@ class ConversationEngine:
         if intent == Intent.NEGATIVE and _is_bare_no(utterance):
             current = self._current_question()
             if current and not _is_part_a_question(current):
-                if _is_age_question(current) and not self._age_fallback_asked:
+                if self._is_age_like(current) and not self._age_fallback_asked:
                     return self._escalate()  # "no" isn't an age -> ask "65 or older?"
-                return self._next_qualifier()  # answered no (incl. "not 65 or older")
+                return self._answered("no")  # answered no (incl. "not 65 or older")
 
         if intent == Intent.NEGATIVE:
             self._negatives += 1
@@ -889,16 +975,12 @@ class ConversationEngine:
             # Age numbers first — KB triggers like "I am" / "years old" must not loop.
             if self._qualify_idx > 0:
                 current_q = self._active_questions()[self._qualify_idx - 1]
-                if _is_age_question(current_q):
-                    age_result = _age_qualify_result(utterance)
-                    if age_result == "yes":
-                        self._positives += 1
-                        return self._next_qualifier()
-                    if age_result == "no":
-                        return self._next_qualifier()
+                if self._is_age_like(current_q):
+                    spoken_age = _extract_age_years(utterance)
+                    if spoken_age is not None:
+                        return self._answered("age", spoken_age)
                     if self._age_fallback_asked and _is_qualify_yes(utterance):
-                        self._positives += 1
-                        return self._next_qualifier()
+                        return self._answered("yes")
                     interpreted = self._interpret(utterance)
                     if interpreted is not None:
                         return interpreted
@@ -919,8 +1001,7 @@ class ConversationEngine:
                 # Part A/B / yes-no qualifies: answer the script before any KB
                 # ("Yes, I have" must not hit "already have benefits").
                 if _is_qualify_yes(utterance):
-                    self._positives += 1
-                    return self._next_qualifier()
+                    return self._answered("yes")
 
             if self._kb_only_answer(utterance):
                 turn = self._respond_offscript_qualify(utterance)
@@ -934,8 +1015,7 @@ class ConversationEngine:
                 return self._escalate()
 
             if _is_qualify_yes(utterance):
-                self._positives += 1
-                return self._next_qualifier()
+                return self._answered("yes")
 
             interpreted = self._interpret(utterance)
             if interpreted is not None:
@@ -956,7 +1036,12 @@ class ConversationEngine:
             self._qualify_idx += 1
             return self._speak_new(q)
 
-        if self._positives >= max(1, len(questions) // 2 + len(questions) % 2):
+        if self.script.has_strict_rules:
+            # Required answers set in the dashboard decide (unclear answers pass).
+            qualified = self._failed_rules == 0
+        else:
+            qualified = self._positives >= max(1, len(questions) // 2 + len(questions) % 2)
+        if qualified:
             self.state = State.TRANSFER
             return Turn(self.script.transfer_line, Action.TRANSFER)
 

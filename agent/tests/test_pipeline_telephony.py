@@ -428,3 +428,97 @@ def test_meaningful_caller_text_ignores_bye_with_punctuation():
 
     assert not _is_meaningful_caller_text("Bye.")
     assert not _is_meaningful_caller_text("bye")
+
+
+def _silence_proc(monkeypatch):
+    import time as _time
+
+    from app.config import ScriptConfig
+    from app.conversation import ConversationEngine
+    from app.pipeline import FronterProcessor
+    from app.speech_renderer import CallState
+
+    script = ScriptConfig(
+        greeting="Hi.",
+        pitch="Medicare check. Do you have Medicare Part A and Part B?",
+        qualifying_questions=["How old are you?"],
+    )
+    engine = ConversationEngine(script=script)
+    engine.open()
+    engine.handle("ok")  # joined pitch + Part A asked
+    proc = FronterProcessor(engine, None, "6666", mic_test=True, telephony=True)
+    proc._opened = True
+    proc._call.finish_bot_playback()  # bot done talking -> caller's turn
+    assert proc._call.can_accept_caller() and proc._call.state == CallState.LISTENING
+    spoken: list = []
+
+    async def fake_deliver(turn, text):
+        spoken.append(turn)
+
+    monkeypatch.setattr(proc, "_deliver_turn", fake_deliver)
+    monkeypatch.setenv("TELEPHONY_SILENCE_REPROMPT_S", "7")
+    proc.last_activity_monotonic = _time.monotonic() - 8
+    return proc, spoken
+
+
+def test_silence_reprompts_then_ends(monkeypatch):
+    import asyncio
+    import time as _time
+
+    from app.conversation import Action
+
+    proc, spoken = _silence_proc(monkeypatch)
+    asyncio.run(proc.maybe_reprompt_silence())
+    assert spoken and spoken[0].reply.startswith("Are you still there?")
+    assert "Part A" in spoken[0].reply
+    proc._call.finish_bot_playback()  # reprompt played
+    proc.last_activity_monotonic = _time.monotonic() - 8
+    asyncio.run(proc.maybe_reprompt_silence())
+    assert spoken[1].action == Action.HANGUP and spoken[1].disposition == "NA"
+
+
+def test_silence_waits_while_caller_talks_or_recently_spoke(monkeypatch):
+    import asyncio
+    import time as _time
+
+    proc, spoken = _silence_proc(monkeypatch)
+    proc._caller_speaking = True
+    asyncio.run(proc.maybe_reprompt_silence())
+    proc._caller_speaking = False
+    proc._caller_voice_at = _time.monotonic() - 2
+    asyncio.run(proc.maybe_reprompt_silence())
+    assert spoken == []
+
+
+def test_answer_resets_silence_count():
+    from app.config import ScriptConfig
+    from app.conversation import Action, ConversationEngine
+
+    e = ConversationEngine(
+        script=ScriptConfig(
+            greeting="Hi.",
+            pitch="Check. Do you have Medicare Part A and Part B?",
+            qualifying_questions=["How old are you?", "Do you make your own decisions?"],
+        )
+    )
+    e.open()
+    e.handle("ok")
+    assert e.handle_silence().action == Action.SPEAK
+    e.handle("yes")                    # answered -> count resets
+    assert e.handle_silence().action == Action.SPEAK
+
+
+def test_phone_tuning_tightens_and_speeds_up():
+    import numpy as np
+
+    from app.voice_tuning import change_tempo, tighten_pauses
+
+    sr = 16000
+    t = np.arange(sr // 2) / sr
+    tone = (0.3 * 32767 * np.sin(2 * np.pi * 200 * t)).astype(np.int16)
+    gap = np.zeros(sr, dtype=np.int16)
+    pcm = np.concatenate([gap, tone, gap, tone, gap]).tobytes()
+    tight = tighten_pauses(pcm, sr, max_gap_ms=300)
+    assert len(tight) / 2 / sr < 1.6          # 3.0s -> ~1.4s
+    faster = change_tempo(pcm, sr, 1.1)
+    assert abs(len(faster) / len(pcm) - 1 / 1.1) < 0.03
