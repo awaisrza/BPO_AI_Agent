@@ -31,6 +31,7 @@ import { DEFAULT_KNOWLEDGE_BASE } from "@/lib/types/database";
 import { readJsonResponse } from "@/lib/fetch-json";
 import { formatSupabaseError } from "@/lib/errors";
 import { cn } from "@/lib/utils";
+import { VoiceLibraryPanel, requestVoiceLibraryBuild } from "@/components/campaigns/voice-library-status";
 
 type EditorSection =
   | "details"
@@ -511,6 +512,8 @@ export function CampaignEditorForm({ id }: { id: string }) {
     }
   }
 
+  const [voiceLibraryKey, setVoiceLibraryKey] = useState(0);
+
   async function handleSave() {
     setSaving(true);
     setError("");
@@ -550,6 +553,9 @@ export function CampaignEditorForm({ id }: { id: string }) {
       if (updateError) throw updateError;
 
       setVicidialCampaignId(vdCampaignId ?? "");
+
+      // v2: record any new/changed script lines into the audio library (GPU picks it up).
+      void requestVoiceLibraryBuild(id).then(() => setVoiceLibraryKey((k) => k + 1));
 
       setSaved(true);
       router.refresh();
@@ -1244,6 +1250,7 @@ export function CampaignEditorForm({ id }: { id: string }) {
                     />
                     <OverviewTile label="Qualifying questions" value={`${questions.length}`} />
                   </div>
+                  <VoiceLibraryPanel campaignId={id} refreshKey={voiceLibraryKey} />
                 </div>
               )}
             </div>

@@ -108,9 +108,14 @@ echo "    Vast must map public 53604 -> internal ${SUP_PORT}, public 53512 -> in
 nohup python run_supervisor.py > /tmp/supervisor.log 2>&1 &
 sleep 20
 
+echo "=== starting voice library builder (records campaign lines; log /tmp/voice_library.log) ==="
+pkill -f run_voice_library_builder 2>/dev/null || true
+nohup python run_voice_library_builder.py > /tmp/voice_library.log 2>&1 &
+
 echo "=== processes ==="
 pgrep -af run_supervisor || echo "NO SUPERVISOR"
 pgrep -af fleet_worker || echo "NO WORKER"
+pgrep -af run_voice_library_builder || echo "NO VOICE LIBRARY BUILDER"
 
 echo "=== health ==="
 curl -sf "http://127.0.0.1:${SUP_PORT}/health" && echo " supervisor OK" || echo " supervisor FAIL"

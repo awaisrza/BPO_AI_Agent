@@ -388,6 +388,47 @@ def _script_cache_lines(script: ScriptConfig, *, telephony: bool = False) -> lis
     )
 
 
+def _load_audio_library(
+    lines: list[str],
+    *,
+    org_id: str | None,
+    sample_rate: int,
+    telephony: bool,
+    reference,
+):
+    """Pre-recorded clips for ``lines`` from the v2 audio library (never fails startup)."""
+    try:
+        from .audio_library import library_for
+
+        library = library_for(
+            org_id=org_id,
+            sample_rate=sample_rate,
+            telephony=telephony,
+            reference_path=reference,
+        )
+        if library is None:
+            return {}, None
+        return library.load(lines).cache, library
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Audio library unavailable (recording on GPU instead): {exc}")
+        return {}, None
+
+
+def _save_to_audio_library(library, recorded: dict[str, bytes]) -> None:
+    """Write lines recorded at startup back to the library so the next bot skips the GPU."""
+    if library is None or not recorded:
+        return
+    saved = 0
+    for text, pcm in recorded.items():
+        try:
+            if library.save(text, pcm):
+                saved += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Audio library: could not save {text[:40]!r}: {exc}")
+    if saved:
+        logger.info(f"Audio library: saved {saved} new line(s)")
+
+
 def _is_chatterbox_backend() -> bool:
     return settings.voice_backend == "chatterbox"
 
@@ -479,7 +520,13 @@ def _build_stt(*, telephony: bool = False):
     )
 
 
-def _build_tts(*, script: ScriptConfig, sample_rate: int, telephony: bool = False):
+def _build_tts(
+    *,
+    script: ScriptConfig,
+    sample_rate: int,
+    telephony: bool = False,
+    org_id: str | None = None,
+):
     if _is_chatterbox_backend():
         from .chatterbox_paths import resolve_chatterbox_device, resolve_chatterbox_reference
         from .chatterbox_tts import ChatterboxTTSService, TELEPHONY_PIPELINE_RATE, warm_chatterbox_cache_sync
@@ -492,20 +539,38 @@ def _build_tts(*, script: ScriptConfig, sample_rate: int, telephony: bool = Fals
         logger.info(
             f"TTS: Chatterbox Turbo (device={device}, ref={reference.name}, telephony={telephony})"
         )
-        try:
-            cache = warm_chatterbox_cache_sync(
-                texts=_script_cache_lines(script, telephony=telephony),
-                reference_path=reference,
-                device=device,
-                exaggeration=settings.chatterbox_exaggeration,
-                cfg_weight=settings.chatterbox_cfg_weight,
-                sample_rate=sample_rate,
-                telephony=telephony,
+        lines = _script_cache_lines(script, telephony=telephony)
+        cache, library = _load_audio_library(
+            lines,
+            org_id=org_id,
+            sample_rate=sample_rate,
+            telephony=telephony,
+            reference=reference,
+        )
+        missing = [line for line in lines if line.strip() and line.strip() not in cache]
+        if missing:
+            logger.info(
+                f"Recording {len(missing)} script line(s) not in the audio library (GPU)…"
             )
-        except Exception as exc:
-            logger.warning(f"Chatterbox cache warm failed (live synthesis only): {exc}")
-            cache = {}
-        logger.info(f"Chatterbox cache warmed: {len(cache)} script line(s)")
+            try:
+                recorded = warm_chatterbox_cache_sync(
+                    texts=missing,
+                    reference_path=reference,
+                    device=device,
+                    exaggeration=settings.chatterbox_exaggeration,
+                    cfg_weight=settings.chatterbox_cfg_weight,
+                    sample_rate=sample_rate,
+                    telephony=telephony,
+                )
+            except Exception as exc:
+                logger.warning(f"Chatterbox cache warm failed (live synthesis only): {exc}")
+                recorded = {}
+            cache.update(recorded)
+            _save_to_audio_library(library, recorded)
+        logger.info(
+            f"Chatterbox script lines ready: {len(cache)} "
+            f"({len(cache) - len(missing)} from audio library)"
+        )
         return ChatterboxTTSService(
             reference_audio=str(reference),
             device=device,
@@ -553,6 +618,7 @@ def prewarm_voice_stack(
     *,
     sample_rate: int = 16000,
     telephony: bool = False,
+    org_id: str | None = None,
 ) -> None:
     """Load STT/TTS weights before the first live call (avoids blocking on connect)."""
     global _cached_stt, _cached_tts
@@ -567,7 +633,7 @@ def prewarm_voice_stack(
     )
     _cached_stt = _build_stt(telephony=telephony)
     _cached_tts[(sample_rate, telephony)] = _build_tts(
-        script=script, sample_rate=sample_rate, telephony=telephony
+        script=script, sample_rate=sample_rate, telephony=telephony, org_id=org_id
     )
     logger.info("Voice stack pre-warm complete.")
 

@@ -30,6 +30,7 @@ Thumbs.db
 
 # Audio cache (pre-synthesized script lines)
 agent/audio_cache/
+agent/.cache/voice-lines/
 
 # ngrok binary (download via agent/tools/download-ngrok.bat)
 agent/tools/ngrok.exe

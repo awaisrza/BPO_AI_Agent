@@ -44,7 +44,12 @@ async def run_fleet_worker(bot_id: str) -> None:
     from .chatterbox_tts import TELEPHONY_PIPELINE_RATE
     from .pipeline import prewarm_voice_stack
 
-    prewarm_voice_stack(ctx.script, sample_rate=TELEPHONY_PIPELINE_RATE, telephony=True)
+    prewarm_voice_stack(
+        ctx.script,
+        sample_rate=TELEPHONY_PIPELINE_RATE,
+        telephony=True,
+        org_id=ctx.org_id,
+    )
     logger.info("Voice stack pre-warmed — agent ready when ViciDial bridges a call")
 
     if ctx.bot_id:
