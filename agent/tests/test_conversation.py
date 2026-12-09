@@ -993,3 +993,87 @@ def test_dashboard_edits_reach_running_worker(monkeypatch):
     ss.refresh_transfer_settings(script, "c1")
     assert script.rule_for("How old are you?").min_age == 65
     assert script.transfer_line == "Connecting you now."
+
+
+# --- Free-form rules: "one of" options and custom AI-checked conditions ----------
+
+def _open_engine(rule, question="Which state do you live in?", **kw):
+    return _ruled_engine([rule, {}], questions=[question, "Do you make your own decisions?"], **kw)
+
+
+def test_one_of_option_passes_without_ai():
+    e = _open_engine({"require": "one_of", "options": ["Texas", "Florida"]})
+    e.handle("yes I do")                         # Part A/B
+    turn = e.handle("I live in Florida")
+    assert "decisions" in turn.reply
+
+
+def test_one_of_other_answer_fails_via_ai():
+    checks = []
+
+    def check(question, condition, utterance):
+        checks.append(condition)
+        return "fail"
+
+    e = _open_engine({"require": "one_of", "options": ["Texas", "Florida"]}, check_condition=check)
+    e.handle("yes I do")
+    turn = e.handle("Ohio")
+    assert turn.action == Action.HANGUP and "isn't a fit" in turn.reply
+    assert "Texas, Florida" in checks[0]
+
+
+def test_custom_condition_pass_and_fail():
+    rule = {"require": "custom", "condition": "Pass if they have a Medicare Advantage plan"}
+
+    e = _open_engine(rule, question="What kind of plan do you have?",
+                     check_condition=lambda q, c, u: "pass")
+    e.handle("yes I do")
+    assert "decisions" in e.handle("the advantage one from Humana").reply
+
+    e = _open_engine(rule, question="What kind of plan do you have?",
+                     check_condition=lambda q, c, u: "fail")
+    e.handle("yes I do")
+    assert e.handle("just original Medicare").action == Action.HANGUP
+
+
+def test_custom_unclear_asks_again_then_closer():
+    rule = {"require": "custom", "condition": "Pass if they have a Medicare Advantage plan"}
+    e = _open_engine(rule, question="What kind of plan do you have?",
+                     check_condition=lambda q, c, u: "unclear")
+    e.handle("yes I do")
+    assert e.handle("hmm").reply == "What kind of plan do you have?"
+    assert e.handle("uh").reply == "Sorry, I didn't catch that. What kind of plan do you have?"
+    assert e.handle("eh").action == Action.TRANSFER   # Part A/B yes -> closer checks
+
+
+def test_custom_bare_no_is_judged_not_treated_as_refusal():
+    rule = {"require": "custom", "condition": "Pass if they do NOT smoke"}
+    e = _open_engine(rule, question="Do you smoke?",
+                     check_condition=lambda q, c, u: "pass" if "no" in u.lower() else "fail")
+    e.handle("yes I do")
+    assert "decisions" in e.handle("No.").reply
+
+
+def test_custom_without_ai_moves_on_for_closer():
+    rule = {"require": "custom", "condition": "Pass if they have a Medicare Advantage plan"}
+    e = _open_engine(rule, question="What kind of plan do you have?")
+    e.handle("yes I do")
+    assert "decisions" in e.handle("the advantage one").reply
+
+
+def test_open_rules_parse():
+    s = ScriptConfig.from_script_json(
+        {
+            "greeting": "g",
+            "pitch": "p",
+            "qualifying_questions": ["State?", "Plan?", "Other?"],
+            "question_rules": [
+                {"require": "one_of", "options": "Texas, Florida ,"},
+                {"require": "custom", "condition": "  Pass if Advantage  "},
+                {"require": "custom", "condition": ""},
+            ],
+        }
+    )
+    assert s.question_rules[0].options == ["Texas", "Florida"]
+    assert s.question_rules[1].condition == "Pass if Advantage"
+    assert s.question_rules[2].require == "any"

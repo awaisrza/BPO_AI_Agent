@@ -452,6 +452,19 @@ class Turn:
 # Called as interpret(question, utterance) -> {"answer": "yes"|"no"|"unclear"|"opt_out"|
 # "not_interested", "age": int | None} or None.
 Interpreter = Callable[[str, str], Optional[dict]]
+# Custom-rule checker: check(question, condition, utterance) -> "pass" | "fail" | "unclear".
+ConditionChecker = Callable[[str, str, str], Optional[str]]
+_DIDNT_CATCH = "Sorry, I didn't catch that."
+
+
+def _option_match(utterance: str, options: list[str]) -> bool:
+    """True if the reply mentions one of the accepted options (word match)."""
+    u = " " + " ".join(_clean(utterance).split()) + " "
+    for option in options:
+        o = " ".join(_clean(option).split())
+        if o and f" {o} " in u:
+            return True
+    return False
 
 
 @dataclass
@@ -460,6 +473,7 @@ class ConversationEngine:
     classify: Classifier = heuristic_classifier
     answer_offscript: Optional[Callable[[str, str], str]] = None
     interpret_answer: Optional[Interpreter] = None
+    check_condition: Optional[ConditionChecker] = None
     # Unclear replies allowed per question before we move on (or transfer).
     max_question_retries: int = 2
 
@@ -571,7 +585,46 @@ class ConversationEngine:
             return self._speak_new(self._age_fallback_retry(current))
         if misses == 1:
             return self._speak_new(current)
+        rule = self._rule(current)
+        if rule and rule.is_open:
+            return self._speak_new(self.didnt_catch_line(current))
         return self._speak_new("Sorry — could you say yes or no?")
+
+    @staticmethod
+    def didnt_catch_line(question: str) -> str:
+        q = question.strip()
+        return f"{_DIDNT_CATCH} {q if q.endswith('?') else q + '?'}"
+
+    def _handle_open_answer(self, utterance: str) -> Turn | None:
+        """Free-form answers: "one of these options" or a custom AI-checked condition."""
+        question = self._current_question()
+        rule = self._rule(question)
+        if rule is None:
+            return None
+        if rule.require == "one_of":
+            if _option_match(utterance, rule.options) and not _has_qualify_negation(utterance):
+                return self._answered("pass")
+            condition = "Pass only if the answer is one of: " + ", ".join(rule.options)
+        else:
+            condition = rule.condition
+        verdict = None
+        if self.check_condition is not None:
+            try:
+                verdict = (self.check_condition(question, condition, utterance) or "").lower()
+            except Exception:  # noqa: BLE001 — never let the model break the call
+                verdict = None
+        if verdict == "pass":
+            return self._answered("pass")
+        if verdict == "fail":
+            return self._answered("fail")
+        if self.check_condition is None:
+            # No AI available: an option list can still fail on a clear "no";
+            # a custom condition can't be judged here, so the closer checks it.
+            if rule.require == "one_of" and _is_bare_no(utterance):
+                return self._answered("fail")
+            if rule.require == "custom" and len(_clean(utterance).split()) >= 1:
+                return self._answered("unknown")
+        return None
 
     def _give_up_on_question(self) -> Turn:
         """Retries used up: hand a likely lead to a human, otherwise move on.
@@ -633,7 +686,12 @@ class ConversationEngine:
         question = self._current_question()
         rule = self._rule(question)
         threshold = self._age_threshold(question) if question else 65
-        if kind == "age" and age is not None:
+        if kind == "unknown":
+            # Couldn't judge (e.g. no AI) — never fails a rule; closer checks it.
+            return self._next_qualifier()
+        if kind in ("pass", "fail"):
+            passed = kind == "pass"
+        elif kind == "age" and age is not None:
             if rule and rule.require == "max_age":
                 passed = age <= threshold
             else:
@@ -909,6 +967,19 @@ class ConversationEngine:
             return self._opt_out()
 
         intent = self.classify(utterance, self.state.value)
+
+        # Free-form questions with a "one of…" or custom rule are judged by meaning.
+        current_open = self._current_question()
+        open_rule = self._rule(current_open) if current_open else None
+        if (
+            open_rule is not None
+            and open_rule.is_open
+            and self.state == State.QUALIFY
+            and not (intent == Intent.NEGATIVE and not _is_bare_no(utterance))
+            and not self._kb_only_answer(utterance)
+        ):
+            turn = self._handle_open_answer(utterance)
+            return turn if turn is not None else self._escalate()
 
         # A bare "no" mid-qualify is usually an ANSWER, not a refusal.
         if intent == Intent.NEGATIVE and _is_bare_no(utterance):

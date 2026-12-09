@@ -112,8 +112,21 @@ if [ -n "${VAST_TCP_PORT_1111:-}" ]; then
     echo "    WARNING: internal port ${SUP_PORT} has no Vast public mapping. Mapped internal ports:"
     env | grep '^VAST_TCP_PORT_' | sed 's/^VAST_TCP_PORT_/      internal /; s/=/ -> public /'
   fi
+elif [ -n "${RUNPOD_POD_ID:-}" ]; then
+  _rp_sup_var="RUNPOD_TCP_PORT_${SUP_PORT}"
+  _rp_media_var="RUNPOD_TCP_PORT_${MEDIA_PORT}"
+  echo "    RunPod public IP: ${RUNPOD_PUBLIC_IP:-unknown (expose TCP ports on the pod)}"
+  echo "    RunPod public ports: supervisor=${!_rp_sup_var:-NOT EXPOSED} (internal ${SUP_PORT}), media=${!_rp_media_var:-NOT EXPOSED} (internal ${MEDIA_PORT})"
+  if [ -z "${!_rp_sup_var:-}" ]; then
+    echo "    WARNING: expose TCP port ${SUP_PORT} on the pod. Exposed ports:"
+    env | grep '^RUNPOD_TCP_PORT_' | sed 's/^RUNPOD_TCP_PORT_/      internal /; s/=/ -> public /' || true
+  fi
+  if [ -n "${RUNPOD_PUBLIC_IP:-}" ] && [ -n "${!_rp_sup_var:-}" ]; then
+    echo "    Vercel GPU_SUPERVISOR_URL=http://${RUNPOD_PUBLIC_IP}:${!_rp_sup_var}"
+    echo "    Dialer bridge -> ${RUNPOD_PUBLIC_IP}:${!_rp_media_var:-?} (bot audio)"
+  fi
 else
-  echo "    Vast must map a public port -> internal ${SUP_PORT}, and one -> internal ${MEDIA_PORT}"
+  echo "    Map a public port -> internal ${SUP_PORT}, and one -> internal ${MEDIA_PORT}"
 fi
 nohup python run_supervisor.py > /tmp/supervisor.log 2>&1 &
 sleep 20

@@ -34,6 +34,10 @@ def resolve_chatterbox_reference(explicit: str | None = None) -> Path:
             _AGENT_ROOT / "models" / "sarah-reference.wav",
             _AGENT_ROOT / "models" / "reference.wav",
             _AGENT_ROOT / "voices" / "sarah-reference.wav",
+            # Container / RunPod: voice uploaded to the persistent volume.
+            Path("/workspace/voice.wav"),
+            # Voice sample shipped in the repo (always present in the image).
+            _AGENT_ROOT / "models" / "benu.wav",
         ]
     )
 

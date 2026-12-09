@@ -1998,6 +1998,9 @@ def _script_cache_lines(script: ScriptConfig, *, telephony: bool = False) -> lis
     for q in questions:
         if engine._is_age_like(q):
             lines.extend([engine._age_fallback_question(q), engine._age_fallback_retry(q)])
+        rule = script.rule_for(q)
+        if rule is not None and rule.is_open:
+            lines.append(engine.didnt_catch_line(q))
     if telephony:
         # Silence reprompts ("Are you still there? <question>") and the no-answer exit.
         from .conversation import _STILL_THERE
@@ -2458,7 +2461,7 @@ def build_pipeline(
         tts = tts_base
     vad = _build_vad(telephony=telephony)
 
-    from .gemini import interpret_enabled, interpret_qualify_answer
+    from .gemini import check_answer_condition, interpret_enabled, interpret_qualify_answer
 
     engine = ConversationEngine(
         script=script,
@@ -2466,6 +2469,7 @@ def build_pipeline(
             q, ctx, script.knowledge_base, telephony=telephony
         ),
         interpret_answer=interpret_qualify_answer if interpret_enabled() else None,
+        check_condition=check_answer_condition if interpret_enabled() else None,
     )
     call_controller = CallController()
     vici = None if mic_test else (vicidial_client or ViciDialClient())

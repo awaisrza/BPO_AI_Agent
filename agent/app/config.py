@@ -31,6 +31,9 @@ class QuestionRule(BaseModel):
       "no"       – caller must say no         (e.g. "Are you on Medicaid?")
       "min_age"  – age must be >= min_age     (e.g. 65+)
       "max_age"  – age must be <= max_age
+      "one_of"   – answer must mention one of ``options`` (e.g. Texas, Florida)
+      "custom"   – ``condition`` in plain English, checked by the AI model
+                   (e.g. "Pass if they have a Medicare Advantage plan")
     on_fail:
       "end"      – end the call politely as soon as the answer fails
       "continue" – finish the questions, then don't transfer
@@ -40,6 +43,8 @@ class QuestionRule(BaseModel):
     require: str = "any"
     min_age: int | None = None
     max_age: int | None = None
+    options: list[str] = Field(default_factory=list)
+    condition: str = ""
     on_fail: str = "end"
 
     @classmethod
@@ -47,7 +52,7 @@ class QuestionRule(BaseModel):
         if not isinstance(raw, dict):
             return cls()
         require = str(raw.get("require") or "any").strip().lower()
-        if require not in {"any", "yes", "no", "min_age", "max_age"}:
+        if require not in {"any", "yes", "no", "min_age", "max_age", "one_of", "custom"}:
             require = "any"
         on_fail = str(raw.get("on_fail") or "end").strip().lower()
         if on_fail not in {"end", "continue"}:
@@ -60,10 +65,20 @@ class QuestionRule(BaseModel):
                 return None
             return age if 18 <= age <= 120 else None
 
+        raw_options = raw.get("options") or []
+        if isinstance(raw_options, str):
+            raw_options = raw_options.split(",")
+        options = [str(o).strip() for o in raw_options if str(o).strip()][:30]
+        condition = str(raw.get("condition") or "").strip()[:500]
+        # A free-text rule with nothing to check is the same as "any answer".
+        if (require == "one_of" and not options) or (require == "custom" and not condition):
+            require = "any"
         return cls(
             require=require,
             min_age=_age(raw.get("min_age")),
             max_age=_age(raw.get("max_age")),
+            options=options if require == "one_of" else [],
+            condition=condition if require == "custom" else "",
             on_fail=on_fail,
         )
 
@@ -74,6 +89,11 @@ class QuestionRule(BaseModel):
     @property
     def is_age(self) -> bool:
         return self.require in {"min_age", "max_age"}
+
+    @property
+    def is_open(self) -> bool:
+        """Free-form answer (not yes/no or age): one_of / custom."""
+        return self.require in {"one_of", "custom"}
 
 
 class ScriptConfig(BaseModel):

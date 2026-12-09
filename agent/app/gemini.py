@@ -186,3 +186,64 @@ Return ONLY JSON: {{"answer": "yes"|"no"|"unclear"|"opt_out"|"not_interested", "
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"Gemini interpret error: {exc}")
         return None
+
+
+def check_answer_condition(
+    question: str,
+    condition: str,
+    utterance: str,
+    *,
+    timeout_secs: float = INTERPRET_TIMEOUT_SECS,
+) -> str | None:
+    """Judge a free-form answer against a campaign's custom rule.
+
+    Returns "pass" | "fail" | "unclear", or None on timeout/error (treated as unclear).
+    """
+    if not settings.google_api_key:
+        return None
+    try:
+        import google.generativeai as genai
+    except ImportError:
+        return None
+
+    prompt = f"""A phone bot asked a caller a qualifying question. Speech-to-text may
+mishear words, so judge what the caller most likely meant.
+
+QUESTION: {question}
+CALLER (transcribed): {utterance}
+RULE SET BY THE CALL CENTER: {condition}
+
+Does the caller's answer meet the rule?
+Return ONLY JSON: {{"result": "pass"|"fail"|"unclear"}}
+- "pass" only if the answer clearly meets the rule.
+- "fail" only if the answer clearly does not meet it.
+- "unclear" if the answer is off-topic, garbled or you are not reasonably sure."""
+
+    def _call() -> str | None:
+        import json
+        import re
+
+        genai.configure(api_key=settings.google_api_key)
+        model = genai.GenerativeModel(settings.gemini_model)
+        response = model.generate_content(
+            prompt, generation_config={"temperature": 0, "max_output_tokens": 20}
+        )
+        match = re.search(r"\{.*\}", response.text or "", re.S)
+        if not match:
+            return None
+        result = str(json.loads(match.group(0)).get("result") or "").strip().lower()
+        return result if result in {"pass", "fail", "unclear"} else "unclear"
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(_call).result(timeout=timeout_secs)
+        logger.info(f"Gemini rule check {condition[:40]!r} / {utterance[:40]!r} -> {result}")
+        return result
+    except FuturesTimeout:
+        logger.warning(f"Gemini rule check timed out after {timeout_secs}s")
+        return None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Gemini rule check error: {exc}")
+        return None

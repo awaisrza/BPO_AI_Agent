@@ -1358,6 +1358,14 @@ function cleanRule(rule: QuestionRule): QuestionRule {
   const out: QuestionRule = { require: rule.require ?? "any", on_fail: rule.on_fail ?? "end" };
   if (out.require === "min_age") out.min_age = clampAge(rule.min_age ?? 65);
   if (out.require === "max_age") out.max_age = clampAge(rule.max_age ?? 80);
+  if (out.require === "one_of") {
+    out.options = (rule.options ?? []).map((o) => o.trim()).filter(Boolean).slice(0, 30);
+    if (out.options.length === 0) return { require: "any", on_fail: out.on_fail };
+  }
+  if (out.require === "custom") {
+    out.condition = (rule.condition ?? "").trim().slice(0, 500);
+    if (!out.condition) return { require: "any", on_fail: out.on_fail };
+  }
   return out;
 }
 
@@ -1372,6 +1380,8 @@ const RULE_LABELS: Record<QuestionRule["require"], string> = {
   no: "Must answer No",
   min_age: "Age at least…",
   max_age: "Age at most…",
+  one_of: "Must mention one of…",
+  custom: "Custom rule (AI checks)…",
 };
 
 /** "Required answer" controls under each qualifying question. */
@@ -1414,6 +1424,25 @@ function QuestionRuleEditor({
           aria-label="Age"
         />
       )}
+      {rule.require === "one_of" && (
+        <Input
+          value={(rule.options ?? []).join(", ")}
+          onChange={(e) => onChange({ options: e.target.value.split(",").map((o) => o.trimStart()) })}
+          placeholder="Texas, Florida, Georgia"
+          className="h-8 min-w-[14rem] flex-1 text-caption"
+          aria-label="Accepted answers, comma separated"
+        />
+      )}
+      {rule.require === "custom" && (
+        <Input
+          value={rule.condition ?? ""}
+          onChange={(e) => onChange({ condition: e.target.value })}
+          placeholder="Pass if they have a Medicare Advantage plan"
+          maxLength={500}
+          className="h-8 min-w-[16rem] flex-1 text-caption"
+          aria-label="Custom rule in plain English"
+        />
+      )}
       {strict && (
         <>
           <span>if not met</span>
@@ -1427,6 +1456,18 @@ function QuestionRuleEditor({
             <option value="continue">Finish questions, don&apos;t transfer</option>
           </Select>
         </>
+      )}
+      {rule.require === "one_of" && (
+        <p className="w-full text-2xs text-foreground-faint">
+          Comma separated. Other answers are checked by AI for meaning (e.g. &quot;the Sunshine State&quot; =
+          Florida).
+        </p>
+      )}
+      {rule.require === "custom" && (
+        <p className="w-full text-2xs text-foreground-faint">
+          Write when the answer should pass, in plain English. The AI judges each reply; if it
+          can&apos;t tell after two tries, the call goes to a closer to check.
+        </p>
       )}
     </div>
   );

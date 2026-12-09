@@ -22,7 +22,7 @@ def _make_wav(pcm: bytes, sample_rate: int = 16000) -> bytes:
 def pool_client(monkeypatch):
     monkeypatch.setenv("INFERENCE_POOL_URL", "http://pool.test:8780")
 
-    async def _fake_transcribe(wav_bytes: bytes, *, no_speech_prob: float) -> str:
+    async def _fake_transcribe(wav_bytes: bytes, *, no_speech_prob: float, **_kw) -> str:
         return "hello there"
 
     async def _fake_synthesize(text: str, *, sample_rate: int, telephony: bool) -> bytes:

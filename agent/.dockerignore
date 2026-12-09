@@ -1,0 +1,16 @@
+.venv
+venv
+.cache
+.pytest_cache
+__pycache__
+**/__pycache__
+*.pyc
+.env
+.env.local
+*.log
+chatterbox-out
+audio_cache
+greeting.wav
+greeting.mp3
+piper
+tests
