@@ -17,15 +17,25 @@ type PodQueryData = {
 
 const RUNPOD_GRAPHQL = "https://api.runpod.io/graphql";
 
-async function runpodGraphql<T>(apiKey: string, query: string): Promise<T> {
+async function runpodGraphql<T>(
+  apiKey: string,
+  query: string,
+  variables?: Record<string, unknown>,
+): Promise<T> {
   const res = await fetch(`${RUNPOD_GRAPHQL}?api_key=${encodeURIComponent(apiKey)}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ query }),
+    body: JSON.stringify(variables ? { query, variables } : { query }),
     cache: "no-store",
   });
 
-  const json = (await res.json()) as RunPodGraphqlResponse<T>;
+  const text = await res.text();
+  let json: RunPodGraphqlResponse<T>;
+  try {
+    json = JSON.parse(text) as RunPodGraphqlResponse<T>;
+  } catch {
+    throw new Error(`RunPod API returned HTTP ${res.status}: ${text.slice(0, 160)}`);
+  }
   if (json.errors?.length) {
     throw new Error(json.errors.map((e) => e.message).join("; "));
   }
@@ -72,4 +82,142 @@ export async function waitForRunPodRunning(
     await new Promise((r) => setTimeout(r, 5000));
   }
   throw new Error(`RunPod pod ${podId} did not reach RUNNING within ${timeoutMs / 1000}s.`);
+}
+
+// ---------------------------------------------------------------------------
+// v2: pod details with public ports, deploy from template, terminate.
+// ---------------------------------------------------------------------------
+
+export type RunPodPort = {
+  ip: string;
+  isIpPublic: boolean;
+  privatePort: number;
+  publicPort: number;
+  type: string;
+};
+
+export type RunPodPodDetails = {
+  id: string;
+  name?: string | null;
+  desiredStatus: string;
+  costPerHr?: number | null;
+  gpuTypeId?: string | null;
+  uptimeInSeconds: number | null;
+  ports: RunPodPort[];
+};
+
+type PodDetailsData = {
+  pod: {
+    id: string;
+    name?: string | null;
+    desiredStatus: string;
+    costPerHr?: number | null;
+    machine?: { gpuTypeId?: string | null } | null;
+    runtime?: { uptimeInSeconds?: number | null; ports?: RunPodPort[] | null } | null;
+  } | null;
+};
+
+/** Pod status plus the public IP/port for each exposed TCP port (null if the pod is gone). */
+export async function getRunPodPod(apiKey: string, podId: string): Promise<RunPodPodDetails | null> {
+  const data = await runpodGraphql<PodDetailsData>(
+    apiKey,
+    `query Pod($input: PodFilter) {
+      pod(input: $input) {
+        id name desiredStatus costPerHr
+        machine { gpuTypeId }
+        runtime { uptimeInSeconds ports { ip isIpPublic privatePort publicPort type } }
+      }
+    }`,
+    { input: { podId } },
+  );
+  const pod = data.pod;
+  if (!pod) return null;
+  return {
+    id: pod.id,
+    name: pod.name,
+    desiredStatus: pod.desiredStatus,
+    costPerHr: pod.costPerHr ?? null,
+    gpuTypeId: pod.machine?.gpuTypeId ?? null,
+    uptimeInSeconds: pod.runtime?.uptimeInSeconds ?? null,
+    ports: pod.runtime?.ports ?? [],
+  };
+}
+
+/** Public IP and internal→public TCP port map, once RunPod has assigned them. */
+export function publicEndpointFromPorts(
+  ports: RunPodPort[],
+): { ip: string; portMap: Record<string, number> } | null {
+  const tcp = ports.filter((p) => p.isIpPublic && p.type?.toLowerCase() === "tcp" && p.publicPort);
+  if (!tcp.length) return null;
+  const portMap: Record<string, number> = {};
+  for (const p of tcp) portMap[String(p.privatePort)] = p.publicPort;
+  return { ip: tcp[0].ip, portMap };
+}
+
+export type DeployPodOptions = {
+  templateId: string;
+  name: string;
+  gpuTypeIds: string[];
+  cloudType?: "SECURE" | "COMMUNITY" | "ALL";
+  networkVolumeId?: string;
+  dataCenterId?: string;
+  containerDiskInGb?: number;
+  ports?: string;
+  env?: Record<string, string>;
+};
+
+type DeployData = { podFindAndDeployOnDemand: { id: string; desiredStatus: string } | null };
+
+/**
+ * Create a new pod from the saved RunPod template. Tries each GPU type in order
+ * until one has capacity (RunPod answers "no instances available" otherwise).
+ */
+export async function deployRunPodPod(
+  apiKey: string,
+  options: DeployPodOptions,
+): Promise<{ id: string; desiredStatus: string; gpuTypeId: string }> {
+  const errors: string[] = [];
+  for (const gpuTypeId of options.gpuTypeIds) {
+    const input: Record<string, unknown> = {
+      templateId: options.templateId,
+      name: options.name,
+      gpuTypeId,
+      gpuCount: 1,
+      cloudType: options.cloudType ?? "SECURE",
+      supportPublicIp: true,
+      volumeInGb: 0,
+      containerDiskInGb: options.containerDiskInGb ?? 30,
+      ports: options.ports ?? "22/tcp,10100/tcp,10200/tcp,10201/tcp,10202/tcp,10203/tcp,10204/tcp,10205/tcp",
+      volumeMountPath: "/workspace",
+    };
+    if (options.networkVolumeId) input.networkVolumeId = options.networkVolumeId;
+    if (options.dataCenterId) input.dataCenterIds = [options.dataCenterId];
+    if (options.env && Object.keys(options.env).length) {
+      input.env = Object.entries(options.env).map(([key, value]) => ({ key, value }));
+    }
+    try {
+      const data = await runpodGraphql<DeployData>(
+        apiKey,
+        `mutation Deploy($input: PodFindAndDeployOnDemandInput) {
+          podFindAndDeployOnDemand(input: $input) { id desiredStatus }
+        }`,
+        { input },
+      );
+      const pod = data.podFindAndDeployOnDemand;
+      if (pod?.id) return { ...pod, gpuTypeId };
+      errors.push(`${gpuTypeId}: no pod returned`);
+    } catch (err) {
+      errors.push(`${gpuTypeId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  throw new Error(`No GPU available to deploy (${errors.join(" | ")}).`);
+}
+
+/** Delete a pod for good. Its network volume (if any) is kept. */
+export async function terminateRunPodPod(apiKey: string, podId: string): Promise<void> {
+  await runpodGraphql<{ podTerminate: unknown }>(
+    apiKey,
+    `mutation Terminate($input: PodTerminateInput!) { podTerminate(input: $input) }`,
+    { input: { podId } },
+  );
 }

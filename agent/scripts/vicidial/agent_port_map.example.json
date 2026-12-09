@@ -1,7 +1,8 @@
 {
   "gpu_host": "79.116.54.219",
-  "agents": {
-    "6666": 53512
-  },
-  "comment": "Copy to /etc/ai-fronter/agent_port_map.json on ViciDial server. Keys are vicidial_agent_user; values are FLEET_WORKER_MEDIA_PORT on GPU."
+  "supervisor_port": 10100,
+  "dashboard_url": "https://your-dashboard.vercel.app",
+  "dashboard_token": "same value as GPU_ENDPOINT_TOKEN in Vercel",
+  "agents": {},
+  "comment": "Copy to /etc/ai-fronter/agent_port_map.json on the ViciDial server. With dashboard_url + dashboard_token the bridge asks the dashboard where the GPU is (IP + public ports change on every RunPod restart). gpu_host/supervisor_port are the fallback. 'agents' pins vicidial_agent_user -> internal media port (10200...) only if you need it."
 }

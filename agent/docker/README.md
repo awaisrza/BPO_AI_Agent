@@ -62,3 +62,36 @@ Push to `v2` → wait for the Action to finish → RunPod: pod menu → **Restar
 enough (it keeps the old image); use **Edit Pod → Save** (re-pulls `:v2`) or
 deploy a new pod from the template. To roll back, set the image to an older
 `:sha-…` tag.
+
+## Automatic start/stop (v2 scheduler)
+
+Once this is set up you no longer copy IPs/ports anywhere: the dashboard starts the
+GPU before calling hours, stops it when nothing needs it, deploys a new pod when the
+old one is dead or can't resume, and tells the dialer where the GPU is.
+
+1. Supabase → SQL editor → run `dashboard/supabase/add-gpu-hosts.sql`.
+2. Vercel env vars (Production + Preview):
+
+   | Variable | Value |
+   | --- | --- |
+   | `RUNPOD_API_KEY` | RunPod → Settings → API Keys (read/write) |
+   | `RUNPOD_TEMPLATE_ID` | id of the template above (Templates page) |
+   | `RUNPOD_NETWORK_VOLUME_ID` | id of the network volume (Storage page) |
+   | `RUNPOD_POD_ID` | optional: an existing pod to start with |
+   | `RUNPOD_GPU_TYPES` | optional, in order of preference, e.g. `NVIDIA RTX A5000,NVIDIA L4,NVIDIA RTX 4090` |
+   | `RUNPOD_CLOUD_TYPE` | optional: `SECURE` (default), `COMMUNITY` or `ALL` |
+   | `CRON_SECRET` | any long random string |
+   | `GPU_ENDPOINT_TOKEN` | another long random string (for the dialer) |
+   | `GPU_SCHEDULE_ENABLED` | `true` |
+
+   Optional knobs: `GPU_SCHEDULE_LEAD_MIN` (10), `GPU_IDLE_GRACE_MIN` (15),
+   `GPU_REPLACE_AFTER_MIN` (10), `GPU_AUTO_REPLACE` (`false` to disable),
+   `GPU_OFF_MODE` (`stop` keeps the pod, `terminate` deletes it — cheapest, needs the
+   network volume), `GPU_MANUAL_HOLD_MIN` (120: a campaign Run outside hours keeps
+   the GPU on this long).
+3. GitHub → repo Settings → Secrets → Actions: `DASHBOARD_URL` and `CRON_SECRET`
+   (the `GPU schedule` workflow calls the scheduler every 5 minutes).
+4. Dialer: in `/etc/ai-fronter/agent_port_map.json` add `dashboard_url` and
+   `dashboard_token` (= `GPU_ENDPOINT_TOKEN`). See `agent_port_map.example.json`.
+5. Calling hours come from Settings → Organization (e.g. `Mon–Fri 9am–5pm`).
+   Settings → GPU shows what the scheduler sees and has a **Check now** button.

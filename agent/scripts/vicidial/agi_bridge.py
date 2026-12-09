@@ -244,6 +244,57 @@ def _fetch_supervisor_port(gpu_host: str, supervisor_port: int, agent_user: str)
     return None
 
 
+DASHBOARD_ENDPOINT_CACHE = Path(os.getenv("AI_FRONTER_ENDPOINT_CACHE", "/tmp/ai_fronter_gpu_endpoint.json"))
+
+
+def _fetch_dashboard_endpoint(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Live GPU address from the dashboard (v2 scheduler), cached for 60s.
+
+    Config: "dashboard_url": "https://your-app.vercel.app", "dashboard_token": "<GPU_ENDPOINT_TOKEN>"
+    (or env AI_FRONTER_DASHBOARD_URL / AI_FRONTER_DASHBOARD_TOKEN). When the GPU
+    is replaced or restarted with new ports, calls follow it without editing files.
+    """
+    base = (os.getenv("AI_FRONTER_DASHBOARD_URL", "").strip() or str(cfg.get("dashboard_url") or "")).rstrip("/")
+    token = os.getenv("AI_FRONTER_DASHBOARD_TOKEN", "").strip() or str(cfg.get("dashboard_token") or "")
+    if not base or not token:
+        return None
+
+    ttl = float(os.getenv("AI_FRONTER_ENDPOINT_TTL_S", "60") or "60")
+    cached: dict[str, Any] | None = None
+    try:
+        cached = json.loads(DASHBOARD_ENDPOINT_CACHE.read_text(encoding="utf-8"))
+        if time.time() - float(cached.get("_fetched_at", 0)) < ttl:
+            return cached
+    except (OSError, ValueError, TypeError):
+        cached = None
+
+    url = f"{base}/api/gpu/endpoint"
+    try:
+        req = Request(url, headers={"Accept": "application/json", "Authorization": f"Bearer {token}"})
+        with urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if payload.get("ok") and payload.get("gpu_host"):
+            payload["_fetched_at"] = time.time()
+            try:
+                DASHBOARD_ENDPOINT_CACHE.write_text(json.dumps(payload), encoding="utf-8")
+            except OSError:
+                pass
+            return payload
+        _log(f"Dashboard endpoint returned no GPU: {payload.get('error')}")
+    except (URLError, OSError, ValueError, TimeoutError) as exc:
+        _log(f"Dashboard endpoint lookup failed ({url}): {exc}")
+    return cached  # stale is better than nothing
+
+
+def _public_port(port: int, port_map: dict[str, Any]) -> int:
+    """Translate an internal GPU port (10200…) to its public port, if mapped."""
+    mapped = port_map.get(str(port)) if port_map else None
+    try:
+        return int(mapped) if mapped else int(port)
+    except (TypeError, ValueError):
+        return int(port)
+
+
 def resolve_media_port(agent_user: str) -> tuple[str, int]:
     override_port = os.getenv("AI_FRONTER_MEDIA_PORT", "").strip()
     if override_port.isdigit():
@@ -253,18 +304,30 @@ def resolve_media_port(agent_user: str) -> tuple[str, int]:
     cfg = _load_config()
     gpu_host = os.getenv("AI_FRONTER_GPU_HOST", "").strip() or str(cfg.get("gpu_host") or "127.0.0.1")
     supervisor_port = int(cfg.get("supervisor_port") or 8770)
+    port_map: dict[str, Any] = dict(cfg.get("port_map") or {})
+
+    live = _fetch_dashboard_endpoint(cfg)
+    if live:
+        gpu_host = str(live.get("gpu_host") or gpu_host)
+        if live.get("supervisor_port"):
+            supervisor_port = int(live["supervisor_port"])
+        port_map.update(live.get("port_map") or {})
+        _log(f"GPU from dashboard: {gpu_host} supervisor:{supervisor_port} ({live.get('status')})")
 
     agents = cfg.get("agents") or {}
     if agent_user in agents:
-        return gpu_host, int(agents[agent_user])
+        return gpu_host, _public_port(int(agents[agent_user]), port_map)
 
     routed = _fetch_router_route(gpu_host, supervisor_port, agent_user)
     if routed is not None:
-        return routed
+        host, port = routed
+        if live and host != gpu_host:
+            host = gpu_host  # supervisor may report its private address
+        return host, _public_port(port, port_map)
 
     live_port = _fetch_supervisor_port(gpu_host, supervisor_port, agent_user)
     if live_port is not None:
-        return gpu_host, live_port
+        return gpu_host, _public_port(live_port, port_map)
 
     raise RuntimeError(
         f"No media port for ViciDial agent {agent_user!r}. "

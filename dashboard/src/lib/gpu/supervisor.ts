@@ -1,3 +1,5 @@
+import { resolveSupervisorUrl } from "@/lib/gpu/host-registry";
+
 const SUPERVISOR_SECRET = process.env.GPU_SUPERVISOR_SECRET?.trim() ?? "";
 
 export type GpuSupervisorWorker = {
@@ -17,8 +19,9 @@ export type GpuSupervisorStatus = {
   workers: GpuSupervisorWorker[];
 };
 
-function supervisorBaseUrl(): string | null {
-  const baseUrl = process.env.GPU_SUPERVISOR_URL?.trim().replace(/\/$/, "");
+/** Live supervisor URL: scheduler registry first, then GPU_SUPERVISOR_URL. */
+async function supervisorBaseUrl(): Promise<string | null> {
+  const baseUrl = await resolveSupervisorUrl();
   return baseUrl || null;
 }
 
@@ -52,7 +55,7 @@ function parseSupervisorWorker(raw: Record<string, unknown>): GpuSupervisorWorke
 
 /** GET /status — worker processes + prewarm progress (requires GPU_SUPERVISOR_URL). */
 export async function fetchGpuSupervisorStatus(): Promise<GpuSupervisorStatus | null> {
-  const baseUrl = supervisorBaseUrl();
+  const baseUrl = await supervisorBaseUrl();
   if (!baseUrl) return null;
 
   try {
@@ -117,7 +120,7 @@ export async function fetchGpuSupervisorStatus(): Promise<GpuSupervisorStatus | 
 
 /** Tail /tmp/fleet_worker_*.log via supervisor (last N lines). */
 export async function fetchGpuWorkerLogTail(botId: string, lines = 8): Promise<string[]> {
-  const baseUrl = supervisorBaseUrl();
+  const baseUrl = await supervisorBaseUrl();
   if (!baseUrl || !botId.trim()) return [];
 
   try {
@@ -135,7 +138,7 @@ export async function fetchGpuWorkerLogTail(botId: string, lines = 8): Promise<s
 
 /** Notify GPU fleet supervisor after Run/Pause campaign (optional). */
 export async function syncGpuSupervisor(campaignId: string, action: "start" | "stop") {
-  const baseUrl = supervisorBaseUrl();
+  const baseUrl = await supervisorBaseUrl();
   if (!baseUrl) {
     return {
       ok: true,

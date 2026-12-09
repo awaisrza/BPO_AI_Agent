@@ -3,7 +3,14 @@ import { NextResponse, type NextRequest } from "next/server";
 import { normalizeSupabaseUrl } from "@/lib/supabase/config";
 
 /** Pages anyone may open without signing in. */
-const PUBLIC_PATHS = ["/login", "/signup", "/auth/callback"];
+const PUBLIC_PATHS = [
+  "/login",
+  "/signup",
+  "/auth/callback",
+  // Machine endpoints: each checks its own secret (CRON_SECRET / GPU_ENDPOINT_TOKEN).
+  "/api/cron",
+  "/api/gpu/endpoint",
+];
 
 function isPublic(pathname: string): boolean {
   return PUBLIC_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));

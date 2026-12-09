@@ -1,3 +1,5 @@
+import { resolveWorkerHealthUrl } from "@/lib/gpu/host-registry";
+
 export type GpuWorkerHealthStatus = {
   configured: boolean;
   reachable: boolean;
@@ -32,8 +34,9 @@ function isCallSlotReady(body: Record<string, unknown>): boolean {
   return isHealthUp(body);
 }
 
-function healthUrl(): string | null {
-  const url = process.env.GPU_WORKER_HEALTH_URL?.trim();
+/** Live worker health URL: scheduler registry first, then GPU_WORKER_HEALTH_URL. */
+async function healthUrl(): Promise<string | null> {
+  const url = await resolveWorkerHealthUrl();
   return url || null;
 }
 
@@ -48,7 +51,7 @@ function formatExtras(body: Record<string, unknown>): string {
 
 /** Single GET to the fleet worker /health endpoint. */
 export async function fetchGpuWorkerHealth(): Promise<GpuWorkerHealthStatus> {
-  const url = healthUrl();
+  const url = await healthUrl();
   if (!url) {
     return {
       configured: false,

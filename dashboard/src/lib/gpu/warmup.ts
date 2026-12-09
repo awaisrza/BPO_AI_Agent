@@ -1,4 +1,5 @@
 import { fetchGpuWorkerHealth } from "./worker-health";
+import { resolveSupervisorUrl } from "./host-registry";
 import { fetchGpuSupervisorStatus, fetchGpuWorkerLogTail, syncGpuSupervisor } from "./supervisor";
 
 export type GpuWarmupPhase =
@@ -85,7 +86,7 @@ export async function fetchGpuWarmupStatus(options?: {
   botId?: string;
 }): Promise<GpuWarmupStatus> {
   const health = await fetchGpuWorkerHealth();
-  const supervisorConfigured = Boolean(process.env.GPU_SUPERVISOR_URL?.trim());
+  const supervisorConfigured = Boolean(await resolveSupervisorUrl());
   const healthConfigured = health.configured;
 
   if (!healthConfigured) {
@@ -230,7 +231,7 @@ export async function fetchGpuWarmupStatus(options?: {
  */
 export async function startGpuWarmup(campaignId: string): Promise<{ message: string }> {
   const health = await fetchGpuWorkerHealth();
-  const supervisorConfigured = Boolean(process.env.GPU_SUPERVISOR_URL?.trim());
+  const supervisorConfigured = Boolean(await resolveSupervisorUrl());
   let supervisorUnreachable = false;
   if (supervisorConfigured) {
     const { fetchGpuSupervisorStatus } = await import("./supervisor");

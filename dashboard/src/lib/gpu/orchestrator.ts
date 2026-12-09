@@ -1,6 +1,14 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getGpuOrchestratorConfig } from "@/lib/gpu/config";
-import { resumeRunPodPod, stopRunPodPod, waitForRunPodRunning } from "@/lib/gpu/runpod";
+import { getRunPodPod, stopRunPodPod, waitForRunPodRunning } from "@/lib/gpu/runpod";
+import { loadGpuHost, resolveSupervisorUrl } from "@/lib/gpu/host-registry";
+import {
+  bringRunPodUp,
+  currentRunPodPodId,
+  holdGpuOn,
+  refreshRunPodEndpoint,
+  releaseGpuHold,
+} from "@/lib/gpu/scheduler";
 import {
   executeVastCommand,
   startVastInstance,
@@ -123,10 +131,18 @@ export async function startGpuForCampaign(campaignId: string): Promise<Orchestra
     const started = await startVastInstance(config.vastApiKey, config.vastInstanceId);
     podInfo = { id: started.id, desiredStatus: started.intendedStatus || "running" };
     await waitForVastRunning(config.vastApiKey, config.vastInstanceId, config.healthTimeoutMs);
-  } else if (needsHostStart && config.runpodApiKey && config.runpodPodId) {
-    podInfo = await resumeRunPodPod(config.runpodApiKey, config.runpodPodId);
-    await waitForRunPodRunning(config.runpodApiKey, config.runpodPodId, config.healthTimeoutMs);
+  } else if (needsHostStart && config.runpodApiKey && (config.runpodPodId || config.runpodTemplateId)) {
+    // Resume the pod (or deploy a fresh one from the template if it can't resume),
+    // then record its new public ports so supervisor/worker URLs follow it.
+    const up = await bringRunPodUp(config, `campaign ${campaignId} started`);
+    podInfo = { id: up.podId, desiredStatus: "RUNNING" };
+    await waitForRunPodRunning(config.runpodApiKey, up.podId, config.healthTimeoutMs);
+    const pod = await getRunPodPod(config.runpodApiKey, up.podId);
+    if (pod) await refreshRunPodEndpoint(config, pod, await loadGpuHost({ fresh: true }));
   }
+  if (config.runpodApiKey) await holdGpuOn();
+  // Registry URL (if the scheduler manages the pod) beats the static env var.
+  config.supervisorUrl = (await resolveSupervisorUrl()) || config.supervisorUrl;
 
   // After a GPU reboot the instance is "running" but supervisor/worker are dead.
   // Restart them via Vast execute (same as SSH: bash scripts/restart_fleet_supervisor.sh).
@@ -217,6 +233,7 @@ export async function stopGpuForCampaign(campaignId: string): Promise<Orchestrat
   }
 
   let supervisor: Record<string, unknown> | undefined;
+  config.supervisorUrl = (await resolveSupervisorUrl()) || config.supervisorUrl;
   if (config.supervisorUrl) {
     try {
       supervisor = await callSupervisor(
@@ -237,8 +254,13 @@ export async function stopGpuForCampaign(campaignId: string): Promise<Orchestrat
   if (shouldStopHost && config.vastApiKey && config.vastInstanceId) {
     const stopped = await stopVastInstance(config.vastApiKey, config.vastInstanceId);
     podInfo = { id: stopped.id, desiredStatus: stopped.intendedStatus || "stopped" };
-  } else if (shouldStopHost && config.runpodApiKey && config.runpodPodId) {
-    podInfo = await stopRunPodPod(config.runpodApiKey, config.runpodPodId);
+  } else if (shouldStopHost && config.runpodApiKey) {
+    const podId = await currentRunPodPodId(config);
+    if (podId) podInfo = await stopRunPodPod(config.runpodApiKey, podId);
+  }
+  if (config.runpodApiKey && !(await anyRunningCampaigns(campaignId))) {
+    // Nothing running: let the scheduler turn the GPU off after its grace period.
+    await releaseGpuHold();
   }
 
   return {
