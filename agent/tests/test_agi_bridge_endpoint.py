@@ -17,7 +17,7 @@ def bridge(tmp_path, monkeypatch):
     cfg = tmp_path / "map.json"
     cfg.write_text(json.dumps({
         "gpu_host": "9.9.9.9", "supervisor_port": 10100,
-        "dashboard_url": "https://dash.example", "dashboard_token": "t",
+        "dashboard_url": "https://dash.example", "dashboard_token": "t", "vercel_bypass": "vb",
     }))
     monkeypatch.setenv("AI_FRONTER_CONFIG", str(cfg))
     for var in ("AI_FRONTER_MEDIA_PORT", "AI_FRONTER_GPU_HOST", "AI_FRONTER_DASHBOARD_URL", "AI_FRONTER_DASHBOARD_TOKEN"):
@@ -57,6 +57,7 @@ def test_uses_dashboard_address_and_public_ports(bridge, monkeypatch):
         seen.append(url)
         if url.endswith("/api/gpu/endpoint"):
             assert req.get_header("Authorization") == "Bearer t"
+            assert req.get_header("X-vercel-protection-bypass") == "vb"
             return _Resp({"ok": True, "gpu_host": "1.2.3.4", "supervisor_port": 40100,
                           "port_map": {"10100": 40100, "10200": 40200}, "status": "running"})
         if "/route?" in url:

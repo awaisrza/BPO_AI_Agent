@@ -56,7 +56,8 @@ const SETUP_LABELS: Record<string, string> = {
 function ago(iso: string | null): string {
   if (!iso) return "never";
   const s = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
-  if (s < 60) return `${s}s ago`;
+  // A PC clock a few minutes off can make this negative; show "just now" then.
+  if (s < 60) return s <= 5 ? "just now" : `${s}s ago`;
   if (s < 3600) return `${Math.round(s / 60)} min ago`;
   return `${Math.round(s / 3600)} h ago`;
 }

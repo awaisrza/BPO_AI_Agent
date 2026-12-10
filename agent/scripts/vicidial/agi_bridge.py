@@ -256,6 +256,8 @@ def _fetch_dashboard_endpoint(cfg: dict[str, Any]) -> dict[str, Any] | None:
     """
     base = (os.getenv("AI_FRONTER_DASHBOARD_URL", "").strip() or str(cfg.get("dashboard_url") or "")).rstrip("/")
     token = os.getenv("AI_FRONTER_DASHBOARD_TOKEN", "").strip() or str(cfg.get("dashboard_token") or "")
+    # Vercel preview URLs sit behind Vercel's login; this secret lets the dialer through.
+    bypass = os.getenv("AI_FRONTER_VERCEL_BYPASS", "").strip() or str(cfg.get("vercel_bypass") or "")
     if not base or not token:
         return None
 
@@ -270,7 +272,10 @@ def _fetch_dashboard_endpoint(cfg: dict[str, Any]) -> dict[str, Any] | None:
 
     url = f"{base}/api/gpu/endpoint"
     try:
-        req = Request(url, headers={"Accept": "application/json", "Authorization": f"Bearer {token}"})
+        headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
+        if bypass:
+            headers["x-vercel-protection-bypass"] = bypass
+        req = Request(url, headers=headers)
         with urlopen(req, timeout=5) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         if payload.get("ok") and payload.get("gpu_host"):
