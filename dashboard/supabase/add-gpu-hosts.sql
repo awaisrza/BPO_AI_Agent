@@ -42,3 +42,6 @@ insert into gpu_hosts (id) values ('primary') on conflict (id) do nothing;
 
 -- Keep the GPU on after a manual "Run" outside calling hours (test calls).
 alter table gpu_hosts add column if not exists hold_on_until timestamptz;
+
+-- Dashboard on/off switch for the auto schedule (null = use GPU_SCHEDULE_ENABLED).
+alter table gpu_hosts add column if not exists schedule_enabled boolean;

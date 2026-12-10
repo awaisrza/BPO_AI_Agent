@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 type Status = {
   schedule: {
     enabled: boolean;
+    envEnabled: boolean;
     leadMinutes: number;
     idleGraceMinutes: number;
     replaceAfterMinutes: number;
@@ -84,16 +85,21 @@ export function GpuSchedulePanel() {
     return () => clearInterval(id);
   }, [load]);
 
-  async function checkNow() {
+  async function control(action: "check" | "enable" | "disable" | "keep_on" | "stop", label: string) {
+    if (action === "stop" && !window.confirm("Stop the GPU now? Any calls in progress will drop.")) return;
     setRunning(true);
-    setResult("");
+    setResult(`${label}…`);
     try {
-      const res = await fetch("/api/gpu/schedule", { method: "POST" });
+      const res = await fetch("/api/gpu/schedule", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(action === "keep_on" ? { action, minutes: 120 } : { action }),
+      });
       const body = await res.json();
       setResult(body.detail ?? body.error ?? "Done.");
       await load();
     } catch (err) {
-      setResult(err instanceof Error ? err.message : "Check failed.");
+      setResult(err instanceof Error ? err.message : `${label} failed.`);
     } finally {
       setRunning(false);
     }
@@ -114,9 +120,34 @@ export function GpuSchedulePanel() {
         <Badge variant={data.decision.wantOn ? "success" : "default"}>
           Schedule wants it {data.decision.wantOn ? "ON" : "OFF"}
         </Badge>
-        <Badge variant={data.schedule.enabled ? "brand" : "warning"}>
-          Auto schedule {data.schedule.enabled ? "enabled" : "off (GPU_SCHEDULE_ENABLED)"}
-        </Badge>
+      </div>
+
+      <div className="flex items-center justify-between gap-4 rounded-lg border border-surface-border px-4 py-3">
+        <div>
+          <p className="text-body font-medium text-foreground">Auto schedule</p>
+          <p className="text-caption text-foreground-muted">
+            {data.schedule.enabled
+              ? "On: the GPU starts before calling hours and stops when nothing needs it."
+              : "Off: the GPU is never started or stopped automatically. Use the buttons below."}
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={data.schedule.enabled}
+          aria-label="Auto schedule"
+          disabled={running}
+          onClick={() => control(data.schedule.enabled ? "disable" : "enable", data.schedule.enabled ? "Turning off" : "Turning on")}
+          className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-40 ${
+            data.schedule.enabled ? "bg-brand" : "bg-surface-border"
+          }`}
+        >
+          <span
+            className={`inline-block h-5 w-5 rounded-full bg-white shadow transition-transform ${
+              data.schedule.enabled ? "translate-x-5" : "translate-x-0.5"
+            }`}
+          />
+        </button>
       </div>
 
       <p className="text-caption text-foreground-muted">{data.decision.reasons.join(" · ")}</p>
@@ -182,11 +213,25 @@ export function GpuSchedulePanel() {
         </div>
       )}
 
-      <div className="flex items-center gap-3">
-        <Button type="button" size="sm" onClick={checkNow} disabled={running}>
-          {running ? "Checking…" : "Check now"}
-        </Button>
-        {result && <span className="text-caption text-foreground-muted">{result}</span>}
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" size="sm" onClick={() => control("check", "Checking")} disabled={running}>
+            Check now
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={() => control("keep_on", "Starting")}
+            disabled={running}
+          >
+            Keep GPU on for 2 hours
+          </Button>
+          <Button type="button" size="sm" variant="danger" onClick={() => control("stop", "Stopping")} disabled={running}>
+            Stop GPU now
+          </Button>
+        </div>
+        {result && <p className="text-caption text-foreground-muted">{result}</p>}
       </div>
 
       {data.events.length > 0 && (

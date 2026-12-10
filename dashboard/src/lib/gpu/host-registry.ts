@@ -27,6 +27,8 @@ export type GpuHostRow = {
   last_action: string | null;
   last_error: string | null;
   hold_on_until: string | null;
+  /** Dashboard switch. null = follow GPU_SCHEDULE_ENABLED. */
+  schedule_enabled: boolean | null;
   updated_at: string;
 };
 

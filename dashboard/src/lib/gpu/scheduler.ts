@@ -96,7 +96,7 @@ export async function computeDesiredState(now: Date, hold?: string | null): Prom
   else reasons.push("no running campaigns");
 
   const holding = Boolean(hold && new Date(hold).getTime() > now.getTime());
-  if (holding) reasons.push(`kept on by a manual Run until ${new Date(hold as string).toISOString()}`);
+  if (holding) reasons.push(`kept on manually until ${new Date(hold as string).toISOString()}`);
 
   return { wantOn: active.length > 0 || holding, reasons, campaigns };
 }
@@ -300,6 +300,34 @@ export async function refreshRunPodEndpoint(
   return endpoint;
 }
 
+/** Dashboard switch wins; env GPU_SCHEDULE_ENABLED is the default. */
+export function scheduleEnabled(row: GpuHostRow | null): boolean {
+  if (row && typeof row.schedule_enabled === "boolean") return row.schedule_enabled;
+  return getGpuScheduleConfig().enabled;
+}
+
+export async function setScheduleEnabled(enabled: boolean): Promise<void> {
+  await saveGpuHost({ schedule_enabled: enabled });
+  await logGpuEvent("schedule", enabled ? "Auto schedule turned on from the dashboard." : "Auto schedule turned off from the dashboard.");
+}
+
+/** "Stop GPU now" button: stop the pod and clear any hold. */
+export async function stopGpuNow(): Promise<{ ok: boolean; detail: string }> {
+  const config = getGpuOrchestratorConfig();
+  if (!config?.runpodApiKey) return { ok: false, detail: "RUNPOD_API_KEY missing." };
+  const podId = await currentRunPodPodId(config);
+  if (!podId) return { ok: false, detail: "No pod to stop." };
+  const pod = await getRunPodPod(config.runpodApiKey, podId);
+  if (!pod || (pod.desiredStatus !== RUNNING && !BOOTING.has(pod.desiredStatus))) {
+    await saveGpuHost({ status: "stopped", hold_on_until: null });
+    return { ok: true, detail: "GPU is already stopped." };
+  }
+  await stopRunPodPod(config.runpodApiKey, pod.id);
+  await saveGpuHost({ status: "stopped", desired_on: false, hold_on_until: null, last_action: "stop", unhealthy_since: null });
+  await logGpuEvent("stop", `Pod ${pod.id} stopped from the dashboard.`);
+  return { ok: true, detail: `Stopped pod ${pod.id}.` };
+}
+
 /** Keep the GPU on for a while after a manual Run (test calls outside hours). */
 export async function holdGpuOn(minutes = Number(process.env.GPU_MANUAL_HOLD_MIN ?? "120")): Promise<void> {
   try {
@@ -327,20 +355,42 @@ export async function runGpuSchedule(options?: {
   const sched = getGpuScheduleConfig();
   const config = getGpuOrchestratorConfig();
 
-  if (!sched.enabled && !options?.manual) {
-    return { ok: true, skipped: "GPU_SCHEDULE_ENABLED is not true", action: "none", detail: "Scheduler off." };
-  }
   if (!config?.runpodApiKey) {
     return { ok: false, skipped: "RUNPOD_API_KEY missing", action: "none", detail: "Add RUNPOD_API_KEY in Vercel." };
   }
 
   const row = await loadGpuHost({ fresh: true });
+  const autoOn = scheduleEnabled(row);
+  if (!autoOn && !options?.manual) {
+    return { ok: true, skipped: "Auto schedule is off", action: "none", detail: "Auto schedule is off." };
+  }
   const decision = await computeDesiredState(now, row?.hold_on_until);
   const podId = row?.pod_id || config.runpodPodId;
   const base = { decision, ok: true };
 
   if (options?.dryRun) {
     return { ...base, action: "dry-run", detail: decision.wantOn ? "Would keep the GPU on." : "Would turn the GPU off." };
+  }
+
+  if (!autoOn) {
+    // Auto schedule paused: never start, stop or replace — just refresh where
+    // the GPU is and whether it's healthy, so the dashboard and dialer follow it.
+    try {
+      const pod = podId ? await getRunPodPod(config.runpodApiKey, podId) : null;
+      const nowIso = now.toISOString();
+      if (!pod || pod.desiredStatus !== RUNNING) {
+        await saveGpuHost({ status: pod ? (BOOTING.has(pod.desiredStatus) ? "starting" : "stopped") : "unknown", last_check_at: nowIso });
+        return { ...base, action: "none", detail: `Auto schedule is off. GPU is ${pod ? pod.desiredStatus.toLowerCase() : "not found"}.` };
+      }
+      const endpoint = await refreshRunPodEndpoint(config, pod, row);
+      const supPort = endpoint?.portMap[String(SUPERVISOR_INTERNAL_PORT)];
+      const healthy = endpoint && supPort ? await supervisorHealthy(endpoint.ip, supPort, config.supervisorSecret) : false;
+      await saveGpuHost({ status: healthy ? "running" : "starting", last_check_at: nowIso, last_error: healthy ? null : "supervisor not answering yet" });
+      return { ...base, action: "none", detail: `Auto schedule is off. GPU is running${healthy ? " and healthy" : ", bot software not answering yet"}.` };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { ...base, ok: false, action: "error", detail: message };
+    }
   }
 
   try {

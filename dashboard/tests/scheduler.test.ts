@@ -1,7 +1,7 @@
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { db } from "./support/fake-admin.ts";
-import { runGpuSchedule } from "../src/lib/gpu/scheduler.ts";
+import { runGpuSchedule, setScheduleEnabled, stopGpuNow } from "../src/lib/gpu/scheduler.ts";
 import { publicEndpointFromPorts } from "../src/lib/gpu/runpod.ts";
 
 // ---- fake RunPod + supervisor over fetch ----
@@ -161,4 +161,31 @@ test("bad key surfaces a clear error", async () => {
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("dashboard switch off: cron does nothing, Check now only refreshes", async () => {
+  pods.pod1.desiredStatus = "RUNNING";
+  await setScheduleEnabled(false);
+  const cron = await runGpuSchedule({ now: OUT_HOURS });
+  assert.equal(cron.skipped, "Auto schedule is off");
+  const later = await runGpuSchedule({ now: new Date(OUT_HOURS.getTime() + 60 * 60_000), manual: true });
+  assert.equal(later.action, "none");
+  assert.equal(host().port_map["10100"], 40100); // address still tracked
+  assert.deepEqual(calls, []); // never stopped, even way past the grace period
+});
+
+test("dashboard switch beats the env var", async () => {
+  process.env.GPU_SCHEDULE_ENABLED = "false";
+  await setScheduleEnabled(true);
+  const r = await runGpuSchedule({ now: IN_HOURS });
+  assert.equal(r.action, "start");
+});
+
+test("stop now stops a running pod and clears the hold", async () => {
+  pods.pod1.desiredStatus = "RUNNING";
+  host().hold_on_until = new Date(Date.now() + 3600_000).toISOString();
+  const r = await stopGpuNow();
+  assert.equal(r.ok, true);
+  assert.deepEqual(calls, ["stop:pod1"]);
+  assert.equal(host().hold_on_until, null);
 });
