@@ -1,99 +1,85 @@
-type RunPodGraphqlResponse<T> = {
-  data?: T;
-  errors?: { message: string }[];
-};
+/**
+ * RunPod REST API v2 (https://api.runpod.io/v2), authenticated with
+ * "Authorization: Bearer <key>". Works with RunPod's fine-grained API keys
+ * (Pods: Read + Write is enough; Templates/Volumes Read for deploys).
+ *
+ * The older GraphQL API rejects fine-grained keys with HTTP 401, which is why
+ * this module no longer uses it.
+ */
 
-type PodResumeData = {
-  podResume: { id: string; desiredStatus: string };
-};
+const RUNPOD_API = "https://api.runpod.io/v2";
 
-type PodStopData = {
-  podStop: { id: string; desiredStatus: string };
-};
+export class RunPodApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
 
-type PodQueryData = {
-  pod: { id: string; desiredStatus: string; runtime?: { uptimeInSeconds?: number } | null } | null;
-};
-
-const RUNPOD_GRAPHQL = "https://api.runpod.io/graphql";
-
-async function runpodGraphql<T>(
+async function runpodRequest<T>(
   apiKey: string,
-  query: string,
-  variables?: Record<string, unknown>,
-): Promise<T> {
-  // Newer RunPod keys (rpa_…) authenticate with a Bearer header; older ones with
-  // ?api_key=. Send both so either kind works.
-  const res = await fetch(`${RUNPOD_GRAPHQL}?api_key=${encodeURIComponent(apiKey)}`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
-    body: JSON.stringify(variables ? { query, variables } : { query }),
+  method: "GET" | "POST" | "DELETE" | "PATCH",
+  path: string,
+  body?: unknown,
+): Promise<T | null> {
+  const res = await fetch(`${RUNPOD_API}${path}`, {
+    method,
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      accept: "application/json",
+      ...(body !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
     cache: "no-store",
   });
 
+  if (res.status === 204) return null;
   const text = await res.text();
-  const snippet = text.replace(/\s+/g, " ").slice(0, 200);
-  let json: RunPodGraphqlResponse<T> & { error?: string; message?: string };
+  let json: unknown = null;
   try {
-    json = JSON.parse(text) as RunPodGraphqlResponse<T> & { error?: string; message?: string };
+    json = text ? JSON.parse(text) : null;
   } catch {
-    throw new Error(`RunPod API returned HTTP ${res.status}: ${snippet}`);
+    json = null;
   }
-  if (json.errors?.length) {
-    throw new Error(json.errors.map((e) => e.message).join("; "));
-  }
-  if (res.status === 401 || res.status === 403) {
-    throw new Error(
-      `RunPod rejected the API key (HTTP ${res.status}). Create a key with Read/Write ("All") access and put it in RUNPOD_API_KEY.`,
-    );
-  }
-  if (!json.data) {
-    throw new Error(`RunPod API returned no data (HTTP ${res.status}): ${json.error ?? json.message ?? snippet}`);
-  }
-  return json.data;
-}
 
-export async function resumeRunPodPod(apiKey: string, podId: string) {
-  const data = await runpodGraphql<PodResumeData>(
-    apiKey,
-    `mutation { podResume(input: { podId: "${podId}", gpuCount: 1 }) { id desiredStatus } }`,
-  );
-  return data.podResume;
-}
-
-export async function stopRunPodPod(apiKey: string, podId: string) {
-  const data = await runpodGraphql<PodStopData>(
-    apiKey,
-    `mutation { podStop(input: { podId: "${podId}" }) { id desiredStatus } }`,
-  );
-  return data.podStop;
-}
-
-export async function getRunPodPodStatus(apiKey: string, podId: string) {
-  const data = await runpodGraphql<PodQueryData>(
-    apiKey,
-    `query { pod(input: { podId: "${podId}" }) { id desiredStatus runtime { uptimeInSeconds } } }`,
-  );
-  return data.pod;
-}
-
-export async function waitForRunPodRunning(
-  apiKey: string,
-  podId: string,
-  timeoutMs = 180_000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const pod = await getRunPodPodStatus(apiKey, podId);
-    const status = pod?.desiredStatus?.toUpperCase() ?? "";
-    if (status === "RUNNING") return;
-    await new Promise((r) => setTimeout(r, 5000));
+  if (!res.ok) {
+    const obj = (json ?? {}) as { message?: string; error?: string; detail?: string; title?: string };
+    const reason = obj.message ?? obj.detail ?? obj.error ?? obj.title ?? text.replace(/\s+/g, " ").slice(0, 200);
+    if (res.status === 401) {
+      throw new RunPodApiError(
+        `RunPod rejected the API key (HTTP 401): ${reason}. Check RUNPOD_API_KEY was pasted whole.`,
+        401,
+      );
+    }
+    if (res.status === 403) {
+      throw new RunPodApiError(
+        `RunPod API key lacks permission (HTTP 403): ${reason}. Give it Pods Read + Write.`,
+        403,
+      );
+    }
+    throw new RunPodApiError(`RunPod API ${method} ${path} failed (HTTP ${res.status}): ${reason}`, res.status);
   }
-  throw new Error(`RunPod pod ${podId} did not reach RUNNING within ${timeoutMs / 1000}s.`);
+  return json as T;
 }
 
 // ---------------------------------------------------------------------------
-// v2: pod details with public ports, deploy from template, terminate.
+// Shapes from the v2 API.
+// ---------------------------------------------------------------------------
+
+type ApiRuntimePort = { private: number; public: number | null; type: string; ip: string | null };
+
+type ApiPod = {
+  id: string;
+  name?: string | null;
+  status: string; // PROVISIONING | STARTING | RUNNING | EXITED | ERROR | TERMINATED
+  cost?: number | null;
+  gpu?: { id?: string | null; count?: number } | null;
+  runtime?: { uptime?: number | null; ports?: ApiRuntimePort[] | null } | null;
+};
+
+// ---------------------------------------------------------------------------
+// Public helpers (same names the rest of the dashboard already uses).
 // ---------------------------------------------------------------------------
 
 export type RunPodPort = {
@@ -107,6 +93,7 @@ export type RunPodPort = {
 export type RunPodPodDetails = {
   id: string;
   name?: string | null;
+  /** RUNNING when the container is up; EXITED when stopped. */
   desiredStatus: string;
   costPerHr?: number | null;
   gpuTypeId?: string | null;
@@ -114,41 +101,81 @@ export type RunPodPodDetails = {
   ports: RunPodPort[];
 };
 
-type PodDetailsData = {
-  pod: {
-    id: string;
-    name?: string | null;
-    desiredStatus: string;
-    costPerHr?: number | null;
-    machine?: { gpuTypeId?: string | null } | null;
-    runtime?: { uptimeInSeconds?: number | null; ports?: RunPodPort[] | null } | null;
-  } | null;
-};
-
-/** Pod status plus the public IP/port for each exposed TCP port (null if the pod is gone). */
-export async function getRunPodPod(apiKey: string, podId: string): Promise<RunPodPodDetails | null> {
-  const data = await runpodGraphql<PodDetailsData>(
-    apiKey,
-    `query Pod($input: PodFilter) {
-      pod(input: $input) {
-        id name desiredStatus costPerHr
-        machine { gpuTypeId }
-        runtime { uptimeInSeconds ports { ip isIpPublic privatePort publicPort type } }
-      }
-    }`,
-    { input: { podId } },
-  );
-  const pod = data.pod;
-  if (!pod) return null;
+function toDetails(pod: ApiPod): RunPodPodDetails {
+  const ports: RunPodPort[] = (pod.runtime?.ports ?? [])
+    .filter((p) => p.public && p.ip)
+    .map((p) => ({
+      ip: p.ip as string,
+      isIpPublic: true,
+      privatePort: p.private,
+      publicPort: p.public as number,
+      type: p.type,
+    }));
   return {
     id: pod.id,
-    name: pod.name,
-    desiredStatus: pod.desiredStatus,
-    costPerHr: pod.costPerHr ?? null,
-    gpuTypeId: pod.machine?.gpuTypeId ?? null,
-    uptimeInSeconds: pod.runtime?.uptimeInSeconds ?? null,
-    ports: pod.runtime?.ports ?? [],
+    name: pod.name ?? null,
+    desiredStatus: (pod.status ?? "").toUpperCase(),
+    costPerHr: pod.cost ?? null,
+    gpuTypeId: pod.gpu?.id ?? null,
+    uptimeInSeconds: pod.runtime?.uptime ?? null,
+    ports,
   };
+}
+
+/** Pod status plus public IP/port per exposed TCP port. null if the pod doesn't exist. */
+export async function getRunPodPod(apiKey: string, podId: string): Promise<RunPodPodDetails | null> {
+  try {
+    const pod = await runpodRequest<ApiPod>(apiKey, "GET", `/pods/${encodeURIComponent(podId)}`);
+    if (!pod) return null;
+    if ((pod.status ?? "").toUpperCase() === "TERMINATED") return null;
+    return toDetails(pod);
+  } catch (err) {
+    if (err instanceof RunPodApiError && err.status === 404) return null;
+    throw err;
+  }
+}
+
+async function podAction(apiKey: string, podId: string, action: "start" | "stop" | "restart" | "terminate") {
+  await runpodRequest(apiKey, "POST", `/pods/${encodeURIComponent(podId)}/action`, { action });
+  return { id: podId, desiredStatus: action === "start" ? "RUNNING" : action === "stop" ? "EXITED" : action };
+}
+
+/** Start a stopped pod. Throws if RunPod can't (e.g. no free GPU on its machine). */
+export async function resumeRunPodPod(apiKey: string, podId: string) {
+  return podAction(apiKey, podId, "start");
+}
+
+export async function stopRunPodPod(apiKey: string, podId: string) {
+  return podAction(apiKey, podId, "stop");
+}
+
+/** Delete a pod for good. Its network volume (if any) is kept. */
+export async function terminateRunPodPod(apiKey: string, podId: string): Promise<void> {
+  try {
+    await runpodRequest(apiKey, "DELETE", `/pods/${encodeURIComponent(podId)}`);
+  } catch (err) {
+    if (err instanceof RunPodApiError && err.status === 404) return;
+    throw err;
+  }
+}
+
+export async function getRunPodPodStatus(apiKey: string, podId: string) {
+  const pod = await getRunPodPod(apiKey, podId);
+  return pod ? { id: pod.id, desiredStatus: pod.desiredStatus, runtime: { uptimeInSeconds: pod.uptimeInSeconds } } : null;
+}
+
+export async function waitForRunPodRunning(
+  apiKey: string,
+  podId: string,
+  timeoutMs = 180_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const pod = await getRunPodPod(apiKey, podId);
+    if (pod?.desiredStatus === "RUNNING") return;
+    await new Promise((r) => setTimeout(r, 5000));
+  }
+  throw new Error(`RunPod pod ${podId} did not reach RUNNING within ${timeoutMs / 1000}s.`);
 }
 
 /** Public IP and internal→public TCP port map, once RunPod has assigned them. */
@@ -170,15 +197,24 @@ export type DeployPodOptions = {
   networkVolumeId?: string;
   dataCenterId?: string;
   containerDiskInGb?: number;
-  ports?: string;
-  env?: Record<string, string>;
+  ports?: string[];
 };
 
-type DeployData = { podFindAndDeployOnDemand: { id: string; desiredStatus: string } | null };
+const DEFAULT_PORTS = [
+  "22/tcp",
+  "10100/tcp",
+  "10200/tcp",
+  "10201/tcp",
+  "10202/tcp",
+  "10203/tcp",
+  "10204/tcp",
+  "10205/tcp",
+];
 
 /**
  * Create a new pod from the saved RunPod template. Tries each GPU type in order
- * until one has capacity (RunPod answers "no instances available" otherwise).
+ * until one has capacity. With a network volume, RunPod places the pod in the
+ * volume's data center.
  */
 export async function deployRunPodPod(
   apiKey: string,
@@ -186,46 +222,26 @@ export async function deployRunPodPod(
 ): Promise<{ id: string; desiredStatus: string; gpuTypeId: string }> {
   const errors: string[] = [];
   for (const gpuTypeId of options.gpuTypeIds) {
-    const input: Record<string, unknown> = {
-      templateId: options.templateId,
+    const body: Record<string, unknown> = {
       name: options.name,
-      gpuTypeId,
-      gpuCount: 1,
-      cloudType: options.cloudType ?? "SECURE",
-      supportPublicIp: true,
-      volumeInGb: 0,
-      containerDiskInGb: options.containerDiskInGb ?? 30,
-      ports: options.ports ?? "22/tcp,10100/tcp,10200/tcp,10201/tcp,10202/tcp,10203/tcp,10204/tcp,10205/tcp",
-      volumeMountPath: "/workspace",
+      templateId: options.templateId,
+      gpu: { id: gpuTypeId, count: 1 },
+      disk: options.containerDiskInGb ?? 30,
+      ports: options.ports ?? DEFAULT_PORTS,
     };
-    if (options.networkVolumeId) input.networkVolumeId = options.networkVolumeId;
-    if (options.dataCenterId) input.dataCenterIds = [options.dataCenterId];
-    if (options.env && Object.keys(options.env).length) {
-      input.env = Object.entries(options.env).map(([key, value]) => ({ key, value }));
+    if (options.cloudType && options.cloudType !== "ALL") body.cloud = options.cloudType;
+    if (options.networkVolumeId) {
+      body.mounts = { network: [{ volumeId: options.networkVolumeId, path: "/workspace" }] };
     }
+    if (options.dataCenterId) body.dataCenterIds = [options.dataCenterId];
     try {
-      const data = await runpodGraphql<DeployData>(
-        apiKey,
-        `mutation Deploy($input: PodFindAndDeployOnDemandInput) {
-          podFindAndDeployOnDemand(input: $input) { id desiredStatus }
-        }`,
-        { input },
-      );
-      const pod = data.podFindAndDeployOnDemand;
-      if (pod?.id) return { ...pod, gpuTypeId };
+      const pod = await runpodRequest<ApiPod>(apiKey, "POST", "/pods", body);
+      if (pod?.id) return { id: pod.id, desiredStatus: (pod.status ?? "PROVISIONING").toUpperCase(), gpuTypeId };
       errors.push(`${gpuTypeId}: no pod returned`);
     } catch (err) {
+      if (err instanceof RunPodApiError && (err.status === 401 || err.status === 403)) throw err;
       errors.push(`${gpuTypeId}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   throw new Error(`No GPU available to deploy (${errors.join(" | ")}).`);
-}
-
-/** Delete a pod for good. Its network volume (if any) is kept. */
-export async function terminateRunPodPod(apiKey: string, podId: string): Promise<void> {
-  await runpodGraphql<{ podTerminate: unknown }>(
-    apiKey,
-    `mutation Terminate($input: PodTerminateInput!) { podTerminate(input: $input) }`,
-    { input: { podId } },
-  );
 }

@@ -49,6 +49,8 @@ export type ScheduleRunResult = {
 };
 
 const RUNNING = "RUNNING";
+/** Pod is booting: leave it alone, check again next run. */
+const BOOTING = new Set(["PROVISIONING", "STARTING"]);
 
 function minutesSince(iso: string | null | undefined, now: Date): number {
   if (!iso) return 0;
@@ -228,6 +230,13 @@ export async function bringRunPodUp(
   if (pod.desiredStatus === RUNNING) {
     return { action: "none", detail: `Pod ${pod.id} already running.`, pod, podId: pod.id };
   }
+  if (BOOTING.has(pod.desiredStatus)) {
+    return { action: "wait", detail: `Pod ${pod.id} is starting (${pod.desiredStatus.toLowerCase()}).`, pod, podId: pod.id };
+  }
+  if (pod.desiredStatus === "ERROR" && canDeploy(config)) {
+    const fresh = await replaceRunPodPod(config, pod.id, "pod is in an error state");
+    return { action: "replace", detail: `Pod ${pod.id} was in error; deployed ${fresh.id}.`, pod: null, podId: fresh.id };
+  }
 
   try {
     await resumeRunPodPod(config.runpodApiKey, pod.id);
@@ -339,7 +348,7 @@ export async function runGpuSchedule(options?: {
     const nowIso = now.toISOString();
 
     if (!decision.wantOn) {
-      if (!pod || pod.desiredStatus !== RUNNING) {
+      if (!pod || (pod.desiredStatus !== RUNNING && !BOOTING.has(pod.desiredStatus))) {
         await saveGpuHost({ desired_on: false, status: pod ? "stopped" : "unknown", last_check_at: nowIso, off_since: row?.off_since ?? nowIso });
         return { ...base, action: "none", detail: "GPU is off, nothing needs it." };
       }
