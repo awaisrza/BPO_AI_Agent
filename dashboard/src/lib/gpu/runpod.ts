@@ -22,25 +22,33 @@ async function runpodGraphql<T>(
   query: string,
   variables?: Record<string, unknown>,
 ): Promise<T> {
+  // Newer RunPod keys (rpa_…) authenticate with a Bearer header; older ones with
+  // ?api_key=. Send both so either kind works.
   const res = await fetch(`${RUNPOD_GRAPHQL}?api_key=${encodeURIComponent(apiKey)}`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
     body: JSON.stringify(variables ? { query, variables } : { query }),
     cache: "no-store",
   });
 
   const text = await res.text();
-  let json: RunPodGraphqlResponse<T>;
+  const snippet = text.replace(/\s+/g, " ").slice(0, 200);
+  let json: RunPodGraphqlResponse<T> & { error?: string; message?: string };
   try {
-    json = JSON.parse(text) as RunPodGraphqlResponse<T>;
+    json = JSON.parse(text) as RunPodGraphqlResponse<T> & { error?: string; message?: string };
   } catch {
-    throw new Error(`RunPod API returned HTTP ${res.status}: ${text.slice(0, 160)}`);
+    throw new Error(`RunPod API returned HTTP ${res.status}: ${snippet}`);
   }
   if (json.errors?.length) {
     throw new Error(json.errors.map((e) => e.message).join("; "));
   }
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(
+      `RunPod rejected the API key (HTTP ${res.status}). Create a key with Read/Write ("All") access and put it in RUNPOD_API_KEY.`,
+    );
+  }
   if (!json.data) {
-    throw new Error("RunPod API returned no data.");
+    throw new Error(`RunPod API returned no data (HTTP ${res.status}): ${json.error ?? json.message ?? snippet}`);
   }
   return json.data;
 }
