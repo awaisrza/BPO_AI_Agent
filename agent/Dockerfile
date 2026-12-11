@@ -34,12 +34,17 @@ WORKDIR /app/agent
 
 # Dependencies first so code-only changes reuse this (large) layer.
 # pkuseg (via chatterbox) builds from source and needs numpy + cython at build time.
+# Chatterbox Turbo (chatterbox.tts_turbo) first shipped in chatterbox-tts 0.1.6. Its
+# declared pins (numpy<1.26, gradio for the demo UI) clash with the lock, so it's
+# installed on its own, plus the two libraries Turbo itself imports.
 COPY requirements.txt requirements-gpu.txt requirements-gpu.lock ./
 RUN python -m pip install --upgrade pip setuptools wheel \
     && python -m pip install -c requirements-gpu.lock numpy cython \
     && python -m pip install --no-build-isolation -c requirements-gpu.lock pkuseg \
     && python -m pip install -r requirements-gpu.txt -c requirements-gpu.lock \
-    && python -c "import torch, chatterbox, pipecat, faster_whisper; print('deps ok', torch.__version__)"
+    && python -m pip install --no-deps chatterbox-tts==0.1.6 \
+    && python -m pip install -c requirements-gpu.lock pyloudnorm omegaconf \
+    && python -c "import torch, chatterbox, pipecat, faster_whisper; from chatterbox.tts_turbo import ChatterboxTurboTTS; print('deps ok', torch.__version__)"
 
 COPY . .
 RUN chmod +x docker/start.sh scripts/*.sh \

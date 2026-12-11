@@ -117,7 +117,18 @@ def _load_model(device: str):
         from chatterbox.tts_turbo import ChatterboxTurboTTS
 
         logger.info(f"Loading Chatterbox Turbo on {device} (first run downloads weights)...")
-        _shared_model = ChatterboxTurboTTS.from_pretrained(device=device)
+        # from_pretrained() insists on a Hugging Face login (token=True) even though
+        # the weights are public; download them ourselves so no HF_TOKEN is needed.
+        import os
+
+        from huggingface_hub import snapshot_download
+
+        local_path = snapshot_download(
+            repo_id="ResembleAI/chatterbox-turbo",
+            token=os.getenv("HF_TOKEN") or None,
+            allow_patterns=["*.safetensors", "*.json", "*.txt", "*.pt", "*.model"],
+        )
+        _shared_model = ChatterboxTurboTTS.from_local(local_path, device)
         _apply_chatterbox_dtype_patch(_shared_model)
         _shared_device = device
         logger.info(f"Chatterbox ready (sample_rate={_shared_model.sr})")
