@@ -73,6 +73,7 @@ type ApiPod = {
   id: string;
   name?: string | null;
   status: string; // PROVISIONING | STARTING | RUNNING | EXITED | ERROR | TERMINATED
+  image?: string | null;
   cost?: number | null;
   gpu?: { id?: string | null; count?: number } | null;
   runtime?: { uptime?: number | null; ports?: ApiRuntimePort[] | null } | null;
@@ -97,6 +98,8 @@ export type RunPodPodDetails = {
   desiredStatus: string;
   costPerHr?: number | null;
   gpuTypeId?: string | null;
+  /** Container image the pod runs, e.g. ghcr.io/x/y:v2 or ghcr.io/x/y@sha256:… */
+  image?: string | null;
   uptimeInSeconds: number | null;
   ports: RunPodPort[];
 };
@@ -117,6 +120,7 @@ function toDetails(pod: ApiPod): RunPodPodDetails {
     desiredStatus: (pod.status ?? "").toUpperCase(),
     costPerHr: pod.cost ?? null,
     gpuTypeId: pod.gpu?.id ?? null,
+    image: pod.image ?? null,
     uptimeInSeconds: pod.runtime?.uptime ?? null,
     ports,
   };
@@ -147,6 +151,19 @@ export async function resumeRunPodPod(apiKey: string, podId: string) {
 
 export async function stopRunPodPod(apiKey: string, podId: string) {
   return podAction(apiKey, podId, "stop");
+}
+
+/** Restart a running pod's container in place. */
+export async function restartRunPodPod(apiKey: string, podId: string) {
+  return podAction(apiKey, podId, "restart");
+}
+
+/**
+ * Point the pod at another container image (same as RunPod's Edit Pod → Save).
+ * A new image reference makes RunPod pull it when the container (re)starts.
+ */
+export async function setRunPodPodImage(apiKey: string, podId: string, image: string): Promise<void> {
+  await runpodRequest(apiKey, "PATCH", `/pods/${encodeURIComponent(podId)}`, { image });
 }
 
 /** Delete a pod for good. Its network volume (if any) is kept. */

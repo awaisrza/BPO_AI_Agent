@@ -10,6 +10,7 @@ import {
   scheduleEnabled,
   setScheduleEnabled,
   stopGpuNow,
+  updateGpuImage,
 } from "@/lib/gpu/scheduler";
 
 export const dynamic = "force-dynamic";
@@ -61,7 +62,7 @@ export async function GET() {
   });
 }
 
-type ControlBody = { action?: "check" | "enable" | "disable" | "keep_on" | "stop"; minutes?: number };
+type ControlBody = { action?: "check" | "enable" | "disable" | "keep_on" | "stop" | "update"; minutes?: number };
 
 /**
  * Settings → GPU buttons:
@@ -69,6 +70,7 @@ type ControlBody = { action?: "check" | "enable" | "disable" | "keep_on" | "stop
  *   enable / disable — turn the auto schedule on or off (no redeploy)
  *   keep_on  — start the GPU if needed and keep it on for `minutes` (default 120)
  *   stop     — stop the GPU now
+ *   update   — restart the GPU on the newest agent build (like RunPod Edit Pod → Save)
  */
 export async function POST(request: Request) {
   if (!(await requireAdmin())) {
@@ -99,6 +101,10 @@ export async function POST(request: Request) {
         action: up.action,
         detail: `GPU kept on for ${minutes} min. ${up.action === "none" ? status.detail : up.detail}`,
       });
+    }
+    if (action === "update") {
+      const result = await updateGpuImage();
+      return NextResponse.json(result, { status: result.ok ? 200 : 500 });
     }
     if (action === "stop") {
       const result = await stopGpuNow();

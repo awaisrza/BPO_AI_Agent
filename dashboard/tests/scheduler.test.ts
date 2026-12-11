@@ -171,7 +171,8 @@ test("dashboard switch off: cron does nothing, Check now only refreshes", async 
   const later = await runGpuSchedule({ now: new Date(OUT_HOURS.getTime() + 60 * 60_000), manual: true });
   assert.equal(later.action, "none");
   assert.equal(host().port_map["10100"], 40100); // address still tracked
-  assert.deepEqual(calls, []); // never stopped, even way past the grace period
+  // Never stopped, even way past the grace period; only told the campaigns once it saw the GPU healthy.
+  assert.deepEqual(calls, ["sync"]);
 });
 
 test("dashboard switch beats the env var", async () => {

@@ -86,8 +86,47 @@ export function GpuSchedulePanel() {
     return () => clearInterval(id);
   }, [load]);
 
-  async function control(action: "check" | "enable" | "disable" | "keep_on" | "stop", label: string) {
+  // After an update the pod restarts on new ports: keep checking (which also
+  // re-points the dialer and restarts the campaigns) until it's healthy again.
+  const [followUntil, setFollowUntil] = useState(0);
+  useEffect(() => {
+    if (!followUntil) return;
+    const id = setInterval(async () => {
+      if (Date.now() > followUntil) {
+        setFollowUntil(0);
+        return;
+      }
+      try {
+        const res = await fetch("/api/gpu/schedule", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "check" }),
+        });
+        const body = await res.json();
+        await load();
+        if (/healthy/.test(body.detail ?? "") && !/not answering/.test(body.detail ?? "")) {
+          setResult("GPU is back on the newest version and healthy. Calls can run again.");
+          setFollowUntil(0);
+        }
+      } catch {
+        // keep trying until the deadline
+      }
+    }, 20_000);
+    return () => clearInterval(id);
+  }, [followUntil, load]);
+
+  async function control(
+    action: "check" | "enable" | "disable" | "keep_on" | "stop" | "update",
+    label: string,
+  ) {
     if (action === "stop" && !window.confirm("Stop the GPU now? Any calls in progress will drop.")) return;
+    if (
+      action === "update" &&
+      !window.confirm(
+        "Restart the GPU on the newest version? Calls in progress will drop and bots are offline for about 5–10 minutes.",
+      )
+    )
+      return;
     setRunning(true);
     setResult(`${label}…`);
     try {
@@ -98,6 +137,9 @@ export function GpuSchedulePanel() {
       });
       const body = await res.json();
       setResult(body.detail ?? body.error ?? "Done.");
+      if (action === "update" && body.ok && body.changed && /restart/i.test(body.detail ?? "")) {
+        setFollowUntil(Date.now() + 20 * 60_000);
+      }
       await load();
     } catch (err) {
       setResult(err instanceof Error ? err.message : `${label} failed.`);
@@ -227,6 +269,15 @@ export function GpuSchedulePanel() {
             disabled={running}
           >
             Keep GPU on for 2 hours
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={() => control("update", "Checking for a newer version")}
+            disabled={running || followUntil > 0}
+          >
+            {followUntil > 0 ? "Updating…" : "Update GPU to newest version"}
           </Button>
           <Button type="button" size="sm" variant="danger" onClick={() => control("stop", "Stopping")} disabled={running}>
             Stop GPU now

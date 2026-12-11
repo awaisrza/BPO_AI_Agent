@@ -16,12 +16,15 @@ import {
   deployRunPodPod,
   getRunPodPod,
   publicEndpointFromPorts,
+  restartRunPodPod,
+  setRunPodPodImage,
   resumeRunPodPod,
   stopRunPodPod,
   terminateRunPodPod,
   type RunPodPodDetails,
 } from "@/lib/gpu/runpod";
 import { describeCallingWindow, isWithinCallingHours } from "@/lib/gpu/schedule";
+import { gpuImageRef, imageName, latestImageDigest } from "@/lib/gpu/image";
 
 /**
  * GPU scheduler (v2). Runs every few minutes from a cron:
@@ -328,6 +331,45 @@ export async function stopGpuNow(): Promise<{ ok: boolean; detail: string }> {
   return { ok: true, detail: `Stopped pod ${pod.id}.` };
 }
 
+/**
+ * Load the newest GPU agent build onto the pod (dashboard "Update GPU").
+ * Same as RunPod's Edit Pod → Save: the pod restarts on the new image, its
+ * ports change, and the next Check picks the new address up for the dialer.
+ */
+export async function updateGpuImage(): Promise<{ ok: boolean; changed: boolean; detail: string }> {
+  const config = getGpuOrchestratorConfig();
+  if (!config?.runpodApiKey) return { ok: false, changed: false, detail: "RUNPOD_API_KEY missing." };
+  const podId = await currentRunPodPodId(config);
+  const pod = podId ? await getRunPodPod(config.runpodApiKey, podId) : null;
+  if (!pod) return { ok: false, changed: false, detail: "No GPU pod found to update." };
+
+  const ref = gpuImageRef();
+  const digest = await latestImageDigest(ref);
+  const target = `${imageName(ref)}@${digest}`;
+  if (pod.image === target) {
+    return { ok: true, changed: false, detail: "GPU already runs the newest version." };
+  }
+
+  const running = pod.desiredStatus === RUNNING || BOOTING.has(pod.desiredStatus);
+  await setRunPodPodImage(config.runpodApiKey, pod.id, target);
+  if (pod.desiredStatus === RUNNING) {
+    try {
+      await restartRunPodPod(config.runpodApiKey, pod.id);
+    } catch (err) {
+      // Some RunPod versions already reset the pod on update; a refused restart is fine then.
+      await logGpuEvent("update", `Restart after update not needed/refused: ${(err as Error).message}`);
+    }
+  }
+  const short = digest.replace("sha256:", "").slice(0, 12);
+  if (running) {
+    await saveGpuHost({ status: "starting", last_action: "update", unhealthy_since: null, last_error: null });
+    await logGpuEvent("update", `Pod ${pod.id} restarting on the newest version (${short}).`);
+    return { ok: true, changed: true, detail: `Updating: the GPU restarts on the newest version (${short}). Calls resume in about 5–10 minutes.` };
+  }
+  await logGpuEvent("update", `Pod ${pod.id} set to the newest version (${short}); used next time it starts.`);
+  return { ok: true, changed: true, detail: `GPU is stopped; it will use the newest version (${short}) next time it starts.` };
+}
+
 /** Keep the GPU on for a while after a manual Run (test calls outside hours). */
 export async function holdGpuOn(minutes = Number(process.env.GPU_MANUAL_HOLD_MIN ?? "120")): Promise<void> {
   try {
@@ -386,6 +428,11 @@ export async function runGpuSchedule(options?: {
       const supPort = endpoint?.portMap[String(SUPERVISOR_INTERNAL_PORT)];
       const healthy = endpoint && supPort ? await supervisorHealthy(endpoint.ip, supPort, config.supervisorSecret) : false;
       await saveGpuHost({ status: healthy ? "running" : "starting", last_check_at: nowIso, last_error: healthy ? null : "supervisor not answering yet" });
+      if (healthy && endpoint && supPort && row?.status !== "running") {
+        // Back after a restart/update: tell the supervisor which campaigns are running.
+        const synced = await syncRunningCampaigns(endpoint.ip, supPort, config.supervisorSecret);
+        await logGpuEvent("start", `GPU healthy at ${endpoint.ip}:${supPort}; synced ${synced} campaign(s).`);
+      }
       return { ...base, action: "none", detail: `Auto schedule is off. GPU is running${healthy ? " and healthy" : ", bot software not answering yet"}.` };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
