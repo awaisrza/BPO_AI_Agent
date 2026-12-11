@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from typing import Awaitable, Callable
 
@@ -2184,8 +2185,10 @@ def _seed_pooled_greeting_cache(
             line = chunk.text.strip()
             if not line or line in cache:
                 continue
+            voice = getattr(svc, "_voice", None)
             cache[line] = client.synthesize_sync(
                 line,
+                **({"voice": voice} if voice else {}),
                 sample_rate=sample_rate,
                 telephony=telephony,
             )
@@ -2236,18 +2239,36 @@ def _save_to_audio_library(library, recorded: dict[str, bytes]) -> None:
         logger.info(f"Audio library: saved {saved} new line(s)")
 
 
+def _voice_reference(script: ScriptConfig):
+    """Campaign voice WAV (dashboard → campaign → Voice); GPU default if unset."""
+    if not _is_chatterbox_backend():
+        return None
+    from .voices import reference_for_script
+
+    return reference_for_script(script)
+
+
+def _tts_cache_key(sample_rate: int, telephony: bool, reference) -> tuple:
+    return (sample_rate, telephony, str(reference) if reference else "")
+
+
 def _build_tts(
     *,
     script: ScriptConfig,
     sample_rate: int,
     telephony: bool = False,
     org_id: str | None = None,
+    reference=None,
 ):
     if _is_chatterbox_backend():
         from .chatterbox_paths import resolve_chatterbox_device, resolve_chatterbox_reference
         from .chatterbox_tts import ChatterboxTTSService, TELEPHONY_PIPELINE_RATE, warm_chatterbox_cache_sync
 
         telephony = telephony or sample_rate == TELEPHONY_PIPELINE_RATE
+        default_ref = resolve_chatterbox_reference(settings.chatterbox_reference_audio or None)
+        reference = reference or default_ref
+        # The pool only needs a voice when it isn't its own default.
+        pool_voice = None if str(reference) == str(default_ref) else str(reference)
         if _inference_pool_enabled():
             from .inference_client import get_inference_client
             from .pooled_tts import PooledChatterboxTTSService
@@ -2259,6 +2280,7 @@ def _build_tts(
                     sample_rate=sample_rate,
                     telephony=telephony,
                     org_id=org_id,
+                    **({"voice": pool_voice} if pool_voice else {}),
                 )
                 logger.info(
                     f"Pooled TTS cache warmed: {warm.get('cache_size', 0)} line(s) "
@@ -2267,11 +2289,12 @@ def _build_tts(
                 )
             except Exception as exc:
                 logger.warning(f"Pooled cache warm failed (live synthesis only): {exc}")
-            svc = PooledChatterboxTTSService(sample_rate=sample_rate)
+            svc = PooledChatterboxTTSService(sample_rate=sample_rate, voice=pool_voice)
             _seed_pooled_greeting_cache(svc, script=script, sample_rate=sample_rate)
+            if pool_voice:
+                logger.info(f"TTS voice: {reference.name} (campaign voice)")
             return svc
 
-        reference = resolve_chatterbox_reference(settings.chatterbox_reference_audio or None)
         device = resolve_chatterbox_device(
             settings.chatterbox_device or settings.whisper_device or None
         )
@@ -2346,7 +2369,31 @@ def _build_tts(
 
 
 _cached_stt = None
-_cached_tts: dict[tuple[int, bool], object] = {}
+_cached_tts: dict[tuple, object] = {}
+_voices_preparing: set[tuple] = set()
+_voices_lock = threading.Lock()
+
+
+def _prepare_voice_in_background(key: tuple, *, script: ScriptConfig, sample_rate: int, org_id, reference) -> None:
+    with _voices_lock:
+        if key in _voices_preparing or key in _cached_tts:
+            return
+        _voices_preparing.add(key)
+    logger.info(f"Voice {getattr(reference, 'name', reference)} not ready — preparing in background")
+
+    def _run() -> None:
+        try:
+            _cached_tts[key] = _build_tts(
+                script=script, sample_rate=sample_rate, telephony=True, org_id=org_id, reference=reference
+            )
+            logger.info(f"Voice {getattr(reference, 'name', reference)} ready for the next call")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Background voice prep failed: {exc}")
+        finally:
+            with _voices_lock:
+                _voices_preparing.discard(key)
+
+    threading.Thread(target=_run, name="voice-prep", daemon=True).start()
 
 
 def prewarm_voice_stack(
@@ -2375,15 +2422,21 @@ def prewarm_voice_stack(
         if _is_local_gpu_backend():
             _cached_stt = _build_stt(telephony=telephony)
         if _is_chatterbox_backend():
-            _cached_tts[(sample_rate, telephony)] = _build_tts(
-                script=script, sample_rate=sample_rate, telephony=telephony, org_id=org_id
+            reference = _voice_reference(script)
+            _cached_tts[_tts_cache_key(sample_rate, telephony, reference)] = _build_tts(
+                script=script,
+                sample_rate=sample_rate,
+                telephony=telephony,
+                org_id=org_id,
+                reference=reference,
             )
         logger.info("Voice stack pre-warm complete (inference pool mode).")
         return
 
     _cached_stt = _build_stt(telephony=telephony)
-    _cached_tts[(sample_rate, telephony)] = _build_tts(
-        script=script, sample_rate=sample_rate, telephony=telephony, org_id=org_id
+    reference = _voice_reference(script)
+    _cached_tts[_tts_cache_key(sample_rate, telephony, reference)] = _build_tts(
+        script=script, sample_rate=sample_rate, telephony=telephony, org_id=org_id, reference=reference
     )
     logger.info("Voice stack pre-warm complete.")
 
@@ -2415,6 +2468,7 @@ def build_pipeline(
     on_call_should_end: Callable[[str], Awaitable[None]] | None = None,
     is_call_active: Callable[[], bool] | None = None,
     telnyx_send_json: Callable[[str], Awaitable[None]] | None = None,
+    org_id: str | None = None,
 ) -> Pipeline:
     """Assemble the live pipeline. `transport` provides audio in/out frames."""
     global _cached_stt
@@ -2450,9 +2504,32 @@ def build_pipeline(
         logger.info("STT: fresh Whisper processor for telephony (shared model weights)")
     else:
         stt = _cached_stt or _build_stt(telephony=False)
-    tts_base = _cached_tts.get((sample_rate, telephony)) or _build_tts(
-        script=script, sample_rate=sample_rate, telephony=telephony, org_id=org_id
-    )
+    # Campaign voice can change between calls (dashboard → campaign → Voice);
+    # each voice gets its own warm TTS, built once and reused.
+    reference = _voice_reference(script)
+    tts_key = _tts_cache_key(sample_rate, telephony, reference)
+    tts_base = _cached_tts.get(tts_key)
+    if tts_base is None and telephony:
+        fallback = next(
+            (t for k, t in _cached_tts.items() if k[0] == sample_rate and k[1] == telephony),
+            None,
+        )
+        if fallback is not None:
+            # New voice not ready: record its lines in the background and keep this
+            # caller on the current voice instead of making them wait in silence.
+            _prepare_voice_in_background(
+                tts_key, script=script, sample_rate=sample_rate, org_id=org_id, reference=reference
+            )
+            tts_base = fallback
+    if tts_base is None:
+        tts_base = _build_tts(
+            script=script,
+            sample_rate=sample_rate,
+            telephony=telephony,
+            org_id=org_id,
+            reference=reference,
+        )
+        _cached_tts[tts_key] = tts_base
     # Each call gets its own TTS instance (shared warm cache) so GPU locks from a
     # prior call cannot block StartFrame on a Telnyx reconnect.
     if telephony and hasattr(tts_base, "clone_with_shared_cache"):
@@ -2536,3 +2613,20 @@ def build_pipeline(
     processors.append(transport.output())
 
     return Pipeline(processors)
+
+
+def cached_telephony_tts(script: ScriptConfig | None = None) -> object | None:
+    """Warm telephony TTS for this script's voice (any telephony TTS if unknown)."""
+    from .chatterbox_tts import TELEPHONY_PIPELINE_RATE
+
+    if script is not None:
+        try:
+            key = _tts_cache_key(TELEPHONY_PIPELINE_RATE, True, _voice_reference(script))
+            if key in _cached_tts:
+                return _cached_tts[key]
+        except Exception:  # noqa: BLE001
+            pass
+    for key, tts in _cached_tts.items():
+        if key[0] == TELEPHONY_PIPELINE_RATE and key[1]:
+            return tts
+    return None

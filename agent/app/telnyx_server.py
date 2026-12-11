@@ -88,10 +88,10 @@ def _log_greeting_cache(script: ScriptConfig) -> None:
     """Warn if the opening line is not pre-cached (Telnyx hangs up after ~3s silence)."""
     try:
         from .chatterbox_tts import TELEPHONY_PIPELINE_RATE
-        from .pipeline import _cached_tts
+        from .pipeline import cached_telephony_tts
         from .speech_renderer import render_speech_telephony
 
-        tts = _cached_tts.get((TELEPHONY_PIPELINE_RATE, True))
+        tts = cached_telephony_tts(script)
         cache = getattr(tts, "_cache", None) if tts else None
         if not cache:
             _event("WARNING: TTS cache empty — first speech may take 3-5s (call may drop)")
@@ -112,10 +112,10 @@ def _log_greeting_cache(script: ScriptConfig) -> None:
 
     try:
         from .chatterbox_tts import TELEPHONY_PIPELINE_RATE
-        from .pipeline import _cached_tts
+        from .pipeline import cached_telephony_tts
         from .speech_renderer import render_speech_telephony, prepare_for_speech
 
-        tts = _cached_tts.get((TELEPHONY_PIPELINE_RATE, True))
+        tts = cached_telephony_tts(script)
         cache = getattr(tts, "_cache", None) if tts else None
         if not cache:
             return

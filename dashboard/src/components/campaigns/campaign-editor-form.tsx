@@ -38,6 +38,7 @@ import { readJsonResponse } from "@/lib/fetch-json";
 import { formatSupabaseError } from "@/lib/errors";
 import { cn } from "@/lib/utils";
 import { VoiceLibraryPanel, requestVoiceLibraryBuild } from "@/components/campaigns/voice-library-status";
+import { useVoices } from "@/components/settings/voices-panel";
 
 type EditorSection =
   | "details"
@@ -113,6 +114,8 @@ export function CampaignEditorForm({ id }: { id: string }) {
   const [pitch, setPitch] = useState("");
   const [questions, setQuestions] = useState<string[]>([]);
   const [questionRules, setQuestionRules] = useState<QuestionRule[]>([]);
+  const [voiceId, setVoiceId] = useState("");
+  const { data: voiceList } = useVoices();
   const [transferPreset, setTransferPreset] = useState("closers-01");
   const [transferCloserUser, setTransferCloserUser] = useState("");
   const [transferCloserName, setTransferCloserName] = useState("");
@@ -189,7 +192,7 @@ export function CampaignEditorForm({ id }: { id: string }) {
         const supabase = createClient();
         const { data: campaign, error: campaignError } = await supabase
           .from("campaigns")
-          .select("id, name, status, script_json, vicidial_campaign_id")
+          .select("id, name, status, script_json, vicidial_campaign_id, voice_id")
           .eq("id", id)
           .single();
 
@@ -205,6 +208,7 @@ export function CampaignEditorForm({ id }: { id: string }) {
 
         setCampaignName(row.name);
         setCampaignStatus(row.status);
+        setVoiceId(row.voice_id ?? "");
         setScriptLabel(script.label ?? `${row.name} v1`);
         setGreeting(script.greeting);
         setPitch(script.pitch);
@@ -579,6 +583,7 @@ export function CampaignEditorForm({ id }: { id: string }) {
           name: trimmedName,
           script_json,
           vicidial_campaign_id: vdCampaignId,
+          voice_id: voiceId || null,
         })
         .eq("id", id);
 
@@ -836,6 +841,42 @@ export function CampaignEditorForm({ id }: { id: string }) {
                       />
                     </Field>
                   </div>
+                  <Field
+                    label="Voice"
+                    description="Who the bot sounds like on this campaign. Add your own in Settings → Voices. Save, then the next call uses it."
+                  >
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <Select
+                        value={voiceId}
+                        onChange={(e) => {
+                          setVoiceId(e.target.value);
+                          setSaved(false);
+                        }}
+                        className="sm:max-w-sm"
+                      >
+                        <option value="">Default (GPU voice)</option>
+                        {(voiceList?.voices ?? []).map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.name}
+                          </option>
+                        ))}
+                        {voiceId &&
+                          voiceList &&
+                          !voiceList.voices.some((v) => v.id === voiceId) && (
+                            <option value={voiceId}>Unknown voice (deleted?)</option>
+                          )}
+                      </Select>
+                      {(() => {
+                        const v = voiceList?.voices.find((x) => x.id === voiceId);
+                        if (v?.url) {
+                          return <audio controls preload="none" src={v.url} className="h-8" />;
+                        }
+                        return v ? (
+                          <span className="text-caption text-foreground-muted">{v.description}</span>
+                        ) : null;
+                      })()}
+                    </div>
+                  </Field>
                   <Field
                     label="ViciDial campaign ID"
                     description="Must match the campaign ID in the BPO dialer (hopper / lists). Use only the ID (e.g. test_cam)."
@@ -1272,6 +1313,13 @@ export function CampaignEditorForm({ id }: { id: string }) {
                     <OverviewTile label="Campaign" value={campaignName || "—"} />
                     <OverviewTile label="Script" value={scriptLabel || "—"} />
                     <OverviewTile label="ViciDial ID" value={vicidialCampaignId || "—"} mono />
+                    <OverviewTile
+                      label="Voice"
+                      value={
+                        voiceList?.voices.find((v) => v.id === voiceId)?.name ??
+                        (voiceId ? "Custom voice" : "Default (GPU voice)")
+                      }
+                    />
                     <OverviewTile
                       label="Status"
                       value={

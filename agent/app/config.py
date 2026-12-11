@@ -99,6 +99,10 @@ class QuestionRule(BaseModel):
 class ScriptConfig(BaseModel):
     """A campaign's fronter script. Loaded per call from the dashboard/DB in production."""
 
+    # Dashboard → campaign → Voice (voice_samples.id). None = the GPU's default voice.
+    # Comes from the campaigns.voice_id column, not script_json.
+    voice_id: str | None = None
+
     greeting: str = "Hi, this is Alex calling on a recorded line. How are you today?"
     pitch: str = (
         "Great — I'll be quick. We help homeowners cut their electricity bill with no upfront cost. "

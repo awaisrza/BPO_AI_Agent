@@ -27,6 +27,8 @@ class TTSRequest(BaseModel):
     text: str = Field(min_length=1)
     sample_rate: int = TELEPHONY_PIPELINE_RATE
     telephony: bool = False
+    # Campaign voice: local reference WAV (app.voices). None = default voice.
+    voice: str | None = None
 
 
 class CacheWarmRequest(BaseModel):
@@ -35,6 +37,7 @@ class CacheWarmRequest(BaseModel):
     telephony: bool = False
     # v2 audio library: load pre-recorded clips for this org before using the GPU.
     org_id: str | None = None
+    voice: str | None = None
 
 
 class _PoolState:
@@ -60,6 +63,27 @@ class _PoolState:
 
 
 _state = _PoolState()
+
+
+def _reference_for(voice: str | None):
+    """Requested campaign voice if it's one we're allowed to use, else the default."""
+    if not voice:
+        return _state.reference_path
+    from pathlib import Path
+
+    from .voices import is_allowed_reference
+
+    if is_allowed_reference(voice):
+        return Path(voice)
+    logger.warning(f"Pool: rejected voice path {voice!r} — using default voice")
+    return _state.reference_path
+
+
+def _cache_key(reference, sample_rate: int, telephony: bool, text: str) -> str:
+    # Default voice keeps the plain-text key so existing warm caches stay valid.
+    if str(reference) == str(_state.reference_path):
+        return text
+    return f"{reference}|{sample_rate}|{int(telephony)}|{text}"
 
 
 def _load_whisper() -> Any:
@@ -141,35 +165,38 @@ async def _synthesize_line(
     *,
     sample_rate: int,
     telephony: bool,
+    voice: str | None = None,
 ) -> bytes:
     line = text.strip()
     if not line:
         return b""
 
-    cached = _state.pcm_cache.get(line)
+    reference = _reference_for(voice)
+    key = _cache_key(reference, sample_rate, telephony, line)
+    cached = _state.pcm_cache.get(key)
     if cached is not None:
         return cached
 
     async with _state.tts_lock:
-        cached = _state.pcm_cache.get(line)
+        cached = _state.pcm_cache.get(key)
         if cached is not None:
             return cached
         pcm = await asyncio.to_thread(
             synthesize_pcm_sync,
             text=line,
-            reference_path=_state.reference_path,
+            reference_path=reference,
             device=_state.device,
             exaggeration=settings.chatterbox_exaggeration,
             cfg_weight=settings.chatterbox_cfg_weight,
             sample_rate=sample_rate,
             telephony=telephony,
         )
-        _state.pcm_cache[line] = pcm
+        _state.pcm_cache[key] = pcm
         return pcm
 
 
-def _audio_library(org_id: str | None, *, sample_rate: int, telephony: bool):
-    """Audio library for this pool's voice (``None`` if disabled/unavailable)."""
+def _audio_library(org_id: str | None, *, sample_rate: int, telephony: bool, reference=None):
+    """Audio library for this voice (``None`` if disabled/unavailable)."""
     try:
         from .audio_library import library_for
 
@@ -177,7 +204,7 @@ def _audio_library(org_id: str | None, *, sample_rate: int, telephony: bool):
             org_id=org_id,
             sample_rate=sample_rate,
             telephony=telephony,
-            reference_path=_state.reference_path,
+            reference_path=reference or _state.reference_path,
         )
     except Exception as exc:  # noqa: BLE001 — never block warm-up on the library
         logger.warning(f"Audio library unavailable: {exc}")
@@ -258,6 +285,7 @@ def build_app() -> FastAPI:
                 body.text,
                 sample_rate=body.sample_rate,
                 telephony=body.telephony,
+                voice=body.voice,
             )
         except Exception as exc:
             logger.error(f"Pool TTS failed: {exc}")
@@ -271,10 +299,15 @@ def build_app() -> FastAPI:
         if not _state.loaded:
             raise HTTPException(status_code=503, detail=_state.load_error or "Pool not ready")
 
+        reference = _reference_for(body.voice)
+
+        def key(text: str) -> str:
+            return _cache_key(reference, body.sample_rate, body.telephony, text)
+
         missing = [
             t.strip()
             for t in body.texts
-            if t.strip() and t.strip() not in _state.pcm_cache
+            if t.strip() and key(t.strip()) not in _state.pcm_cache
         ]
         if not missing:
             return {
@@ -288,12 +321,14 @@ def build_app() -> FastAPI:
             body.org_id,
             sample_rate=body.sample_rate,
             telephony=body.telephony,
+            reference=reference,
         )
         from_library = await asyncio.to_thread(_load_from_library, library, missing)
         if from_library:
-            _state.pcm_cache.update(from_library)
-            missing = [t for t in missing if t not in _state.pcm_cache]
-            logger.info(f"Pool cache: {len(from_library)} line(s) from audio library")
+            for text, pcm in from_library.items():
+                _state.pcm_cache[key(text)] = pcm
+            missing = [t for t in missing if key(t) not in _state.pcm_cache]
+            logger.info(f"Pool cache: {len(from_library)} line(s) from audio library ({reference.name})")
         if not missing:
             return {
                 "warmed": 0,
@@ -307,7 +342,7 @@ def build_app() -> FastAPI:
             def _warm() -> dict[str, bytes]:
                 return warm_chatterbox_cache_sync(
                     texts=missing,
-                    reference_path=_state.reference_path,
+                    reference_path=reference,
                     device=_state.device,
                     exaggeration=settings.chatterbox_exaggeration,
                     cfg_weight=settings.chatterbox_cfg_weight,
@@ -316,7 +351,8 @@ def build_app() -> FastAPI:
                 )
 
             warmed = await asyncio.to_thread(_warm)
-            _state.pcm_cache.update(warmed)
+            for text, pcm in warmed.items():
+                _state.pcm_cache[key(text)] = pcm
 
         saved = await asyncio.to_thread(_save_to_library, library, warmed)
         if saved:

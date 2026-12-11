@@ -62,7 +62,7 @@ def _load_bundled_campaign(campaign_id: str) -> ScriptConfig | None:
 def _fetch_campaign_row(campaign_id: str) -> dict[str, Any]:
     base, key = supabase_config()
     url = f"{base}/rest/v1/campaigns"
-    params = {"id": f"eq.{campaign_id}", "select": "id,name,script_json"}
+    params = {"id": f"eq.{campaign_id}", "select": "id,name,script_json,voice_id"}
 
     last_error: Exception | None = None
     with httpx.Client(timeout=_HTTP_TIMEOUT) as client:
@@ -113,7 +113,9 @@ def load_script_for_campaign(campaign_id: str) -> ScriptConfig:
     script_json = row.get("script_json") or {}
     if script_json:
         _write_cache(campaign_id, script_json)
-    return _parse_script_json(script_json, source=f"Supabase campaign '{name}'")
+    script = _parse_script_json(script_json, source=f"Supabase campaign '{name}'")
+    script.voice_id = row.get("voice_id") or None
+    return script
 
 
 def load_bot_context(bot_id: str) -> BotRunContext:
@@ -124,7 +126,7 @@ def load_bot_context(bot_id: str) -> BotRunContext:
     url = f"{base}/rest/v1/bots"
     params = {
         "id": f"eq.{bot_id}",
-        "select": "id,name,org_id,vicidial_agent_user,campaign_id,campaigns(script_json,name,vicidial_campaign_id)",
+        "select": "id,name,org_id,vicidial_agent_user,campaign_id,campaigns(script_json,name,vicidial_campaign_id,voice_id)",
     }
 
     with httpx.Client(timeout=_HTTP_TIMEOUT) as client:
@@ -150,6 +152,7 @@ def load_bot_context(bot_id: str) -> BotRunContext:
     script = _parse_script_json(
         script_json, source=f"bot '{bot_name}' / campaign '{campaign_name}'"
     )
+    script.voice_id = campaign.get("voice_id") or None
     vicidial_campaign_id = (campaign.get("vicidial_campaign_id") or "").strip() or None
     vicidial = resolve_vicidial_config(org_id)
 
@@ -182,7 +185,7 @@ def refresh_transfer_settings(script: ScriptConfig, campaign_id: str | None) -> 
         with httpx.Client(timeout=5.0) as client:
             resp = client.get(
                 f"{base}/rest/v1/campaigns",
-                params={"id": f"eq.{campaign_id}", "select": "script_json"},
+                params={"id": f"eq.{campaign_id}", "select": "script_json,voice_id"},
                 headers=supabase_headers(key),
             )
             resp.raise_for_status()
@@ -193,6 +196,10 @@ def refresh_transfer_settings(script: ScriptConfig, campaign_id: str | None) -> 
     if not rows:
         return
     data = rows[0].get("script_json") or {}
+    voice_id = rows[0].get("voice_id") or None
+    if script.voice_id != voice_id:
+        logger.info(f"Campaign voice updated: {script.voice_id!r} -> {voice_id!r}")
+        script.voice_id = voice_id
     for field in _TRANSFER_FIELDS:
         value = data.get(field)
         value = str(value).strip() if value is not None else None
@@ -211,7 +218,7 @@ def refresh_transfer_settings(script: ScriptConfig, campaign_id: str | None) -> 
         return
     changed = []
     for field in ScriptConfig.model_fields:
-        if field in _TRANSFER_FIELDS:
+        if field in _TRANSFER_FIELDS or field == "voice_id":
             continue
         new_value = getattr(fresh, field)
         if getattr(script, field) != new_value:
@@ -241,7 +248,7 @@ def load_campaign_context(campaign_id: str) -> BotRunContext:
     url = f"{base}/rest/v1/campaigns"
     params = {
         "id": f"eq.{campaign_id}",
-        "select": "id,name,org_id,vicidial_campaign_id,script_json",
+        "select": "id,name,org_id,vicidial_campaign_id,script_json,voice_id",
     }
 
     with httpx.Client(timeout=_HTTP_TIMEOUT) as client:
@@ -256,6 +263,7 @@ def load_campaign_context(campaign_id: str) -> BotRunContext:
     name = row.get("name") or campaign_id
     script_json = row.get("script_json") or {}
     script = _parse_script_json(script_json, source=f"Supabase campaign '{name}'")
+    script.voice_id = row.get("voice_id") or None
     org_id = row.get("org_id")
     vicidial = resolve_vicidial_config(org_id)
 

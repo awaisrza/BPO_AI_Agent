@@ -141,20 +141,20 @@ class LazySynthesizer:
     """Picks pool vs local Chatterbox on the first line, so an idle builder uses no GPU."""
 
     def __init__(self) -> None:
-        self._fn: Callable[[str], bytes] | None = None
+        self._fn: Callable[..., bytes] | None = None
 
-    def __call__(self, text: str) -> bytes:
+    def __call__(self, text: str, reference: Any = None) -> bytes:
         if self._fn is None:
             self._fn, _ = make_synthesizer()
-        return self._fn(text)
+        return self._fn(text, reference)
 
 
-def make_synthesizer() -> tuple[Callable[[str], bytes], Any]:
-    """Return (synthesize(text) -> PCM, reference_path) for telephony audio."""
+def make_synthesizer() -> tuple[Callable[..., bytes], Any]:
+    """Return (synthesize(text, reference=None) -> PCM, default reference) for telephony audio."""
     from .chatterbox_paths import resolve_chatterbox_device, resolve_chatterbox_reference
     from .config import settings
 
-    reference = resolve_chatterbox_reference(settings.chatterbox_reference_audio or None)
+    default_ref = resolve_chatterbox_reference(settings.chatterbox_reference_audio or None)
     pool = _pool_url(wait_sec=float(os.getenv("VOICE_LIBRARY_POOL_WAIT_SEC", "300") or "300"))
     if pool:
         from .inference_client import InferenceClient
@@ -162,20 +162,22 @@ def make_synthesizer() -> tuple[Callable[[str], bytes], Any]:
         client = InferenceClient(pool)
         logger.info(f"Voice library: recording through inference pool {pool}")
 
-        def _via_pool(text: str) -> bytes:
-            return client.synthesize_sync(text, sample_rate=TELEPHONY_RATE, telephony=True)
+        def _via_pool(text: str, reference: Any = None) -> bytes:
+            voice = None if not reference or str(reference) == str(default_ref) else str(reference)
+            return client.synthesize_sync(text, sample_rate=TELEPHONY_RATE, telephony=True, voice=voice)
 
-        return _via_pool, reference
+        return _via_pool, default_ref
+    reference = default_ref
 
     from .chatterbox_tts import synthesize_pcm_sync
 
     device = resolve_chatterbox_device(settings.chatterbox_device or settings.whisper_device or None)
     logger.info(f"Voice library: recording with local Chatterbox (device={device})")
 
-    def _local(text: str) -> bytes:
+    def _local(text: str, voice_ref: Any = None) -> bytes:
         return synthesize_pcm_sync(
             text=text,
-            reference_path=reference,
+            reference_path=voice_ref or reference,
             device=device,
             exaggeration=settings.chatterbox_exaggeration,
             cfg_weight=settings.chatterbox_cfg_weight,
@@ -184,6 +186,29 @@ def make_synthesizer() -> tuple[Callable[[str], bytes], Any]:
         )
 
     return _local, reference
+
+
+def campaign_reference(campaign_id: str) -> Any:
+    """The campaign's chosen voice (dashboard → campaign → Voice), else the default."""
+    from .voices import default_reference, reference_for_script
+
+    try:
+        from .supabase_scripts import load_script_for_campaign
+
+        return reference_for_script(load_script_for_campaign(campaign_id))
+    except Exception as exc:  # noqa: BLE001 — never block a build on the voice lookup
+        logger.warning(f"Voice library: campaign voice lookup failed ({exc}) — default voice")
+        return default_reference()
+
+
+def _takes_reference(fn: Callable[..., bytes]) -> bool:
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return len(params) >= 2 or any(p.kind == p.VAR_POSITIONAL for p in params.values())
 
 
 def campaign_lines(campaign_id: str) -> list[str]:
@@ -206,9 +231,17 @@ def build_job(
     reference: Any,
     lines_for: Callable[[str], list[str]] = campaign_lines,
     library_factory: Callable[..., AudioLibrary | None] = library_for,
+    reference_for: Callable[[str], Any] | None = None,
 ) -> dict[str, int]:
     campaign_id = job["campaign_id"]
     lines = lines_for(campaign_id)
+    if reference_for is not None:
+        reference = reference_for(campaign_id)
+    if _takes_reference(synthesize):
+        base_synth = synthesize
+
+        def synthesize(text: str) -> bytes:  # noqa: F811 — bind this campaign's voice
+            return base_synth(text, reference)
     library = library_factory(
         org_id=job["org_id"],
         sample_rate=TELEPHONY_RATE,
@@ -282,7 +315,13 @@ def process_queue_once(
             return handled
         handled += 1
         try:
-            build_job(claimed, queue=queue, synthesize=synthesize, reference=reference)
+            build_job(
+                claimed,
+                queue=queue,
+                synthesize=synthesize,
+                reference=reference,
+                reference_for=campaign_reference,
+            )
         except JobSuperseded:
             logger.info(f"Voice library job {claimed['campaign_id']}: superseded by a newer save")
         except Exception as exc:  # noqa: BLE001

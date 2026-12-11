@@ -442,6 +442,7 @@ async def _run_vicidial_call_locked(websocket, ctx: BotRunContext) -> None:
             on_call_should_end=_on_call_should_end,
             is_call_active=lambda: not shutdown.done,
             telnyx_send_json=_ws_send_json,
+            org_id=ctx.org_id,
         )
         build_ms = (time.monotonic() - build_started) * 1000
         _event(f"=== PIPELINE BUILT in {build_ms:.0f}ms ===")
