@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { requireCampaign } from "@/lib/api-auth";
 import { setCampaignRunningStatus } from "@/lib/campaigns";
 import { fetchGpuWarmupStatus, startGpuWarmup } from "@/lib/gpu/warmup";
 import { createClient } from "@/lib/supabase/server";
@@ -23,6 +24,8 @@ export async function GET(_request: Request, { params }: RouteParams) {
   }
 
   const { id } = await params;
+  const auth = await requireCampaign(id);
+  if (!auth.ok) return auth.response;
   const supabase = await createClient();
   const botId = await campaignBotId(supabase, id);
   const status = await fetchGpuWarmupStatus({ campaignId: id, botId: botId ?? undefined });
@@ -40,6 +43,8 @@ export async function POST(_request: Request, { params }: RouteParams) {
   }
 
   const { id } = await params;
+  const auth = await requireCampaign(id);
+  if (!auth.ok) return auth.response;
   const supabase = await createClient();
 
   const statusUpdate = await setCampaignRunningStatus(supabase, id, "running");

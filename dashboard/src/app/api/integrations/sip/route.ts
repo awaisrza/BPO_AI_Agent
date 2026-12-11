@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { ensureOrganizationForApi } from "@/lib/auth";
-import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
+import { requireOrg } from "@/lib/api-auth";
 
 function slugify(name: string): string {
   return (
@@ -23,38 +22,25 @@ function buildSipUri(agentUser: string, orgRef: string): string {
 
 export async function GET() {
   const domain = sipDomain();
-  const org = await ensureOrganizationForApi();
-  if (!org) {
-    return NextResponse.json({
-      domain,
-      org_id: null,
-      org_slug: null,
-      template: `sip:{agent}@{org_ref}.${domain}`,
-      bots: [],
-    });
-  }
+  const auth = await requireOrg();
+  if (!auth.ok) return auth.response;
+  const { org } = auth.ctx;
 
   const orgRef = process.env.SIP_ORG_USE_UUID === "true" ? org.id : slugify(org.name);
 
-  let bots: { id: string; name: string; agent_user: string; sip_uri: string }[] = [];
-  if (isAdminConfigured()) {
-    const admin = createAdminClient();
-    if (admin) {
-      const { data } = await admin
-        .from("bots")
-        .select("id, name, vicidial_agent_user")
-        .eq("org_id", org.id)
-        .order("name", { ascending: true });
-      bots = (data ?? [])
-        .filter((b) => (b.vicidial_agent_user ?? "").trim())
-        .map((b) => ({
-          id: b.id,
-          name: b.name,
-          agent_user: b.vicidial_agent_user!.trim(),
-          sip_uri: buildSipUri(b.vicidial_agent_user!.trim(), orgRef),
-        }));
-    }
-  }
+  const { data } = await auth.ctx.supabase
+    .from("bots")
+    .select("id, name, vicidial_agent_user")
+    .eq("org_id", org.id)
+    .order("name", { ascending: true });
+  const bots = (data ?? [])
+    .filter((b) => (b.vicidial_agent_user ?? "").trim())
+    .map((b) => ({
+      id: b.id as string,
+      name: b.name as string,
+      agent_user: b.vicidial_agent_user!.trim(),
+      sip_uri: buildSipUri(b.vicidial_agent_user!.trim(), orgRef),
+    }));
 
   return NextResponse.json({
     domain,

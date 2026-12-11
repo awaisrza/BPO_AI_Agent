@@ -34,19 +34,14 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        ctx = resolve_script(
+        script, agent_user = resolve_script(
             campaign_id=args.campaign_id,
             script_file=args.script_file,
         )
     except ScriptLoadError as exc:
         raise SystemExit(str(exc)) from exc
 
-    run_telnyx_server(
-        ctx.script,
-        args.agent_user or ctx.agent_user,
-        dial_to=args.dial,
-        vicidial_client=ctx.vicidial_client(),
-    )
+    run_telnyx_server(script, args.agent_user or agent_user, dial_to=args.dial)
 
 
 if __name__ == "__main__":

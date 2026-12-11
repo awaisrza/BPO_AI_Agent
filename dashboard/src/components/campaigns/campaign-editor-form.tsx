@@ -26,11 +26,19 @@ import type { VicidialCampaignOption } from "@/lib/vicidial/campaigns";
 import { normalizeVicidialCampaignId } from "@/lib/vicidial/campaigns";
 import type { VicidialCloser } from "@/lib/vicidial/closers";
 import { createClient, isSupabaseConfigured, supabaseConfigHelp } from "@/lib/supabase/client";
-import type { CampaignRow, CampaignStatus, KnowledgeEntry, ScriptJson } from "@/lib/types/database";
+import type {
+  CampaignRow,
+  CampaignStatus,
+  KnowledgeEntry,
+  QuestionRule,
+  ScriptJson,
+} from "@/lib/types/database";
 import { DEFAULT_KNOWLEDGE_BASE } from "@/lib/types/database";
 import { readJsonResponse } from "@/lib/fetch-json";
 import { formatSupabaseError } from "@/lib/errors";
 import { cn } from "@/lib/utils";
+import { VoiceLibraryPanel, requestVoiceLibraryBuild } from "@/components/campaigns/voice-library-status";
+import { useVoices } from "@/components/settings/voices-panel";
 
 type EditorSection =
   | "details"
@@ -105,6 +113,9 @@ export function CampaignEditorForm({ id }: { id: string }) {
   const [greeting, setGreeting] = useState("");
   const [pitch, setPitch] = useState("");
   const [questions, setQuestions] = useState<string[]>([]);
+  const [questionRules, setQuestionRules] = useState<QuestionRule[]>([]);
+  const [voiceId, setVoiceId] = useState("");
+  const { data: voiceList } = useVoices();
   const [transferPreset, setTransferPreset] = useState("closers-01");
   const [transferCloserUser, setTransferCloserUser] = useState("");
   const [transferCloserName, setTransferCloserName] = useState("");
@@ -181,7 +192,7 @@ export function CampaignEditorForm({ id }: { id: string }) {
         const supabase = createClient();
         const { data: campaign, error: campaignError } = await supabase
           .from("campaigns")
-          .select("id, name, status, script_json, vicidial_campaign_id")
+          .select("id, name, status, script_json, vicidial_campaign_id, voice_id")
           .eq("id", id)
           .single();
 
@@ -197,10 +208,16 @@ export function CampaignEditorForm({ id }: { id: string }) {
 
         setCampaignName(row.name);
         setCampaignStatus(row.status);
+        setVoiceId(row.voice_id ?? "");
         setScriptLabel(script.label ?? `${row.name} v1`);
         setGreeting(script.greeting);
         setPitch(script.pitch);
         setQuestions(script.qualifying_questions ?? []);
+        setQuestionRules(
+          (script.qualifying_questions ?? []).map(
+            (_, i) => script.question_rules?.[i] ?? { require: "any", on_fail: "end" },
+          ),
+        );
         setTransferLine(script.transfer_line);
         setNotInterestedLine(script.not_interested_line);
         setTransferPreset(script.transfer_preset ?? "closers-01");
@@ -310,6 +327,20 @@ export function CampaignEditorForm({ id }: { id: string }) {
 
   function addQuestion() {
     setQuestions((prev) => [...prev, ""]);
+    setQuestionRules((prev) => [...prev, { require: "any", on_fail: "end" }]);
+    setSaved(false);
+  }
+
+  function updateQuestionRule(index: number, patch: Partial<QuestionRule>) {
+    setQuestionRules((prev) => {
+      const next = [...prev];
+      while (next.length <= index) next.push({ require: "any", on_fail: "end" });
+      const merged = { ...next[index], ...patch };
+      if (patch.require === "min_age" && !merged.min_age) merged.min_age = 65;
+      if (patch.require === "max_age" && !merged.max_age) merged.max_age = 80;
+      next[index] = merged;
+      return next;
+    });
     setSaved(false);
   }
 
@@ -320,6 +351,7 @@ export function CampaignEditorForm({ id }: { id: string }) {
 
   function removeQuestion(index: number) {
     setQuestions((prev) => prev.filter((_, i) => i !== index));
+    setQuestionRules((prev) => prev.filter((_, i) => i !== index));
     setSaved(false);
   }
 
@@ -511,6 +543,8 @@ export function CampaignEditorForm({ id }: { id: string }) {
     }
   }
 
+  const [voiceLibraryKey, setVoiceLibraryKey] = useState(0);
+
   async function handleSave() {
     setSaving(true);
     setError("");
@@ -528,6 +562,11 @@ export function CampaignEditorForm({ id }: { id: string }) {
         greeting,
         pitch,
         qualifying_questions: questions.map((q) => q.trim()).filter(Boolean),
+        // Keep rules aligned with the (filtered) questions.
+        question_rules: questions
+          .map((q, i) => ({ q: q.trim(), rule: questionRules[i] ?? { require: "any" as const } }))
+          .filter(({ q }) => Boolean(q))
+          .map(({ rule }) => cleanRule(rule)),
         transfer_line: transferLine,
         not_interested_line: notInterestedLine,
         transfer_preset: transferPreset,
@@ -544,12 +583,16 @@ export function CampaignEditorForm({ id }: { id: string }) {
           name: trimmedName,
           script_json,
           vicidial_campaign_id: vdCampaignId,
+          voice_id: voiceId || null,
         })
         .eq("id", id);
 
       if (updateError) throw updateError;
 
       setVicidialCampaignId(vdCampaignId ?? "");
+
+      // v2: record any new/changed script lines into the audio library (GPU picks it up).
+      void requestVoiceLibraryBuild(id).then(() => setVoiceLibraryKey((k) => k + 1));
 
       setSaved(true);
       router.refresh();
@@ -799,6 +842,42 @@ export function CampaignEditorForm({ id }: { id: string }) {
                     </Field>
                   </div>
                   <Field
+                    label="Voice"
+                    description="Who the bot sounds like on this campaign. Add your own in Settings → Voices. Save, then the next call uses it."
+                  >
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <Select
+                        value={voiceId}
+                        onChange={(e) => {
+                          setVoiceId(e.target.value);
+                          setSaved(false);
+                        }}
+                        className="sm:max-w-sm"
+                      >
+                        <option value="">Default (GPU voice)</option>
+                        {(voiceList?.voices ?? []).map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.name}
+                          </option>
+                        ))}
+                        {voiceId &&
+                          voiceList &&
+                          !voiceList.voices.some((v) => v.id === voiceId) && (
+                            <option value={voiceId}>Unknown voice (deleted?)</option>
+                          )}
+                      </Select>
+                      {(() => {
+                        const v = voiceList?.voices.find((x) => x.id === voiceId);
+                        if (v?.url) {
+                          return <audio controls preload="none" src={v.url} className="h-8" />;
+                        }
+                        return v ? (
+                          <span className="text-caption text-foreground-muted">{v.description}</span>
+                        ) : null;
+                      })()}
+                    </div>
+                  </Field>
+                  <Field
                     label="ViciDial campaign ID"
                     description="Must match the campaign ID in the BPO dialer (hopper / lists). Use only the ID (e.g. test_cam)."
                   >
@@ -912,7 +991,8 @@ export function CampaignEditorForm({ id }: { id: string }) {
                           Qualifying questions
                         </p>
                         <p className="text-2xs text-foreground-faint">
-                          Asked one at a time after the pitch
+                          Asked one at a time after the pitch. Set a required answer to
+                          only transfer callers your closers want (e.g. 65+).
                         </p>
                       </div>
                       <Button type="button" variant="secondary" size="sm" onClick={addQuestion}>
@@ -940,12 +1020,18 @@ export function CampaignEditorForm({ id }: { id: string }) {
                           <span className="mt-2 shrink-0 font-mono text-xs text-foreground-faint">
                             Q{index + 1}
                           </span>
-                          <Input
-                            value={q}
-                            onChange={(e) => updateQuestion(index, e.target.value)}
-                            placeholder="e.g. Do you currently have Medicare Part A and B?"
-                            className="flex-1 border-transparent bg-transparent px-0 focus:border-surface-border focus:bg-surface-overlay"
-                          />
+                          <div className="min-w-0 flex-1 space-y-2">
+                            <Input
+                              value={q}
+                              onChange={(e) => updateQuestion(index, e.target.value)}
+                              placeholder="e.g. Do you currently have Medicare Part A and B?"
+                              className="border-transparent bg-transparent px-0 focus:border-surface-border focus:bg-surface-overlay"
+                            />
+                            <QuestionRuleEditor
+                              rule={questionRules[index] ?? { require: "any", on_fail: "end" }}
+                              onChange={(patch) => updateQuestionRule(index, patch)}
+                            />
+                          </div>
                           <Button
                             type="button"
                             variant="ghost"
@@ -1114,9 +1200,15 @@ export function CampaignEditorForm({ id }: { id: string }) {
                       {closersError}
                     </p>
                   )}
-                  {!closersLoading && !closersError && closers.length === 0 && (
+                  {!closersLoading &&
+                    !closersError &&
+                    closers.filter((c) => !botAgentUsers.includes(c.user)).length === 0 && (
                     <p className="text-caption text-foreground-muted">
-                      No closers logged in. Ask them to log into ViciDial, then Refresh.
+                      {closers.length > 0
+                        ? `No human closers logged in. Only AI bot users are logged into ViciDial (${closers
+                            .map((c) => c.user)
+                            .join(", ")}). Log a closer in with their own ViciDial user, then Refresh.`
+                        : "No closers logged in. Ask them to log into ViciDial, then Refresh."}
                     </p>
                   )}
                   {transferCloserUser && (
@@ -1222,6 +1314,13 @@ export function CampaignEditorForm({ id }: { id: string }) {
                     <OverviewTile label="Script" value={scriptLabel || "—"} />
                     <OverviewTile label="ViciDial ID" value={vicidialCampaignId || "—"} mono />
                     <OverviewTile
+                      label="Voice"
+                      value={
+                        voiceList?.voices.find((v) => v.id === voiceId)?.name ??
+                        (voiceId ? "Custom voice" : "Default (GPU voice)")
+                      }
+                    />
+                    <OverviewTile
                       label="Status"
                       value={
                         campaignStatus === "running" ? "Running — agents can go live" : "Paused"
@@ -1238,6 +1337,7 @@ export function CampaignEditorForm({ id }: { id: string }) {
                     />
                     <OverviewTile label="Qualifying questions" value={`${questions.length}`} />
                   </div>
+                  <VoiceLibraryPanel campaignId={id} refreshKey={voiceLibraryKey} />
                 </div>
               )}
             </div>
@@ -1297,6 +1397,126 @@ function OverviewTile({
       >
         {value}
       </p>
+    </div>
+  );
+}
+
+
+function cleanRule(rule: QuestionRule): QuestionRule {
+  const out: QuestionRule = { require: rule.require ?? "any", on_fail: rule.on_fail ?? "end" };
+  if (out.require === "min_age") out.min_age = clampAge(rule.min_age ?? 65);
+  if (out.require === "max_age") out.max_age = clampAge(rule.max_age ?? 80);
+  if (out.require === "one_of") {
+    out.options = (rule.options ?? []).map((o) => o.trim()).filter(Boolean).slice(0, 30);
+    if (out.options.length === 0) return { require: "any", on_fail: out.on_fail };
+  }
+  if (out.require === "custom") {
+    out.condition = (rule.condition ?? "").trim().slice(0, 500);
+    if (!out.condition) return { require: "any", on_fail: out.on_fail };
+  }
+  return out;
+}
+
+function clampAge(value: number): number {
+  if (!Number.isFinite(value)) return 65;
+  return Math.min(120, Math.max(18, Math.round(value)));
+}
+
+const RULE_LABELS: Record<QuestionRule["require"], string> = {
+  any: "Any answer",
+  yes: "Must answer Yes",
+  no: "Must answer No",
+  min_age: "Age at least…",
+  max_age: "Age at most…",
+  one_of: "Must mention one of…",
+  custom: "Custom rule (AI checks)…",
+};
+
+/** "Required answer" controls under each qualifying question. */
+function QuestionRuleEditor({
+  rule,
+  onChange,
+}: {
+  rule: QuestionRule;
+  onChange: (patch: Partial<QuestionRule>) => void;
+}) {
+  const strict = rule.require !== "any";
+  const isAge = rule.require === "min_age" || rule.require === "max_age";
+  const ageValue = rule.require === "max_age" ? rule.max_age ?? 80 : rule.min_age ?? 65;
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-caption text-foreground-muted">
+      <span>Required answer</span>
+      <Select
+        value={rule.require}
+        onChange={(e) => onChange({ require: e.target.value as QuestionRule["require"] })}
+        className="h-8 w-auto text-caption"
+        aria-label="Required answer"
+      >
+        {(Object.keys(RULE_LABELS) as QuestionRule["require"][]).map((key) => (
+          <option key={key} value={key}>
+            {RULE_LABELS[key]}
+          </option>
+        ))}
+      </Select>
+      {isAge && (
+        <Input
+          type="number"
+          min={18}
+          max={120}
+          value={ageValue}
+          onChange={(e) => {
+            const value = clampAge(Number(e.target.value));
+            onChange(rule.require === "max_age" ? { max_age: value } : { min_age: value });
+          }}
+          className="h-8 w-20 text-caption"
+          aria-label="Age"
+        />
+      )}
+      {rule.require === "one_of" && (
+        <Input
+          value={(rule.options ?? []).join(", ")}
+          onChange={(e) => onChange({ options: e.target.value.split(",").map((o) => o.trimStart()) })}
+          placeholder="Texas, Florida, Georgia"
+          className="h-8 min-w-[14rem] flex-1 text-caption"
+          aria-label="Accepted answers, comma separated"
+        />
+      )}
+      {rule.require === "custom" && (
+        <Input
+          value={rule.condition ?? ""}
+          onChange={(e) => onChange({ condition: e.target.value })}
+          placeholder="Pass if they have a Medicare Advantage plan"
+          maxLength={500}
+          className="h-8 min-w-[16rem] flex-1 text-caption"
+          aria-label="Custom rule in plain English"
+        />
+      )}
+      {strict && (
+        <>
+          <span>if not met</span>
+          <Select
+            value={rule.on_fail ?? "end"}
+            onChange={(e) => onChange({ on_fail: e.target.value as "end" | "continue" })}
+            className="h-8 w-auto text-caption"
+            aria-label="If not met"
+          >
+            <option value="end">End the call politely</option>
+            <option value="continue">Finish questions, don&apos;t transfer</option>
+          </Select>
+        </>
+      )}
+      {rule.require === "one_of" && (
+        <p className="w-full text-2xs text-foreground-faint">
+          Comma separated. Other answers are checked by AI for meaning (e.g. &quot;the Sunshine State&quot; =
+          Florida).
+        </p>
+      )}
+      {rule.require === "custom" && (
+        <p className="w-full text-2xs text-foreground-faint">
+          Write when the answer should pass, in plain English. The AI judges each reply; if it
+          can&apos;t tell after two tries, the call goes to a closer to check.
+        </p>
+      )}
     </div>
   );
 }

@@ -1,13 +1,15 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Building2, Scale, Users } from "lucide-react";
+import { AudioLines, Building2, Cpu, Scale, Users } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { OrganizationSettingsForm } from "@/components/settings/organization-settings-form";
 import { UsersSettingsTable } from "@/components/settings/users-settings-table";
 import { ComplianceSettingsForm } from "@/components/settings/compliance-settings-form";
+import { GpuSchedulePanel } from "@/components/settings/gpu-schedule-panel";
+import { VoicesPanel } from "@/components/settings/voices-panel";
 
-type Section = "organization" | "users" | "compliance";
+type Section = "organization" | "users" | "compliance" | "voices" | "gpu";
 
 const SECTIONS: {
   id: Section;
@@ -36,6 +38,20 @@ const SECTIONS: {
     hint: "DNC · consent · retention",
     icon: Scale,
     dot: "bg-status-warning",
+  },
+  {
+    id: "voices",
+    label: "Voices",
+    hint: "Bot voice samples",
+    icon: AudioLines,
+    dot: "bg-brand",
+  },
+  {
+    id: "gpu",
+    label: "GPU",
+    hint: "Auto start/stop · calling hours",
+    icon: Cpu,
+    dot: "bg-status-success",
   },
 ];
 
@@ -109,6 +125,8 @@ export function SettingsPageClient() {
               {section === "organization" && <OrganizationSettingsForm embedded />}
               {section === "users" && <UsersSettingsTable embedded />}
               {section === "compliance" && <ComplianceSettingsForm embedded />}
+              {section === "voices" && <VoicesPanel />}
+              {section === "gpu" && <GpuSchedulePanel />}
             </div>
           </div>
         </section>

@@ -1,13 +1,16 @@
 "use client";
 
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useState } from "react";
+import { safeNextPath } from "@/lib/safe-next";
 import { createClient, supabaseConfigHelp } from "@/lib/supabase/client";
 import { getOrgId } from "@/lib/get-org-id";
 import { Button } from "@/components/ui/button";
 import { Field, Input } from "@/components/ui/input";
 
 export function LoginForm() {
+  const searchParams = useSearchParams();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -58,7 +61,7 @@ export function LoginForm() {
         // Workspace not ready — dashboard layout will show setup page
       }
 
-      window.location.assign("/");
+      window.location.assign(safeNextPath(searchParams.get("next")));
     } catch (err) {
       setError(err instanceof Error ? err.message : supabaseConfigHelp());
       setLoading(false);

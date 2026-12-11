@@ -11,16 +11,14 @@ import httpx
 from loguru import logger
 
 from .bot_context import BotRunContext
-from .config import ScriptConfig, settings
+from .config import ScriptConfig
+from .supabase_client import ScriptLoadError, supabase_config, supabase_headers
 
 _AGENT_ROOT = Path(__file__).resolve().parent.parent
 _CACHE_DIR = _AGENT_ROOT / ".cache" / "campaigns"
 _BUNDLED_DIR = _AGENT_ROOT / "scripts" / "campaigns"
 _HTTP_TIMEOUT = 30.0
 _HTTP_RETRIES = 3
-
-
-from .supabase_client import ScriptLoadError, supabase_config, supabase_headers
 
 
 def _parse_script_json(data: dict[str, Any], *, source: str) -> ScriptConfig:
@@ -64,7 +62,7 @@ def _load_bundled_campaign(campaign_id: str) -> ScriptConfig | None:
 def _fetch_campaign_row(campaign_id: str) -> dict[str, Any]:
     base, key = supabase_config()
     url = f"{base}/rest/v1/campaigns"
-    params = {"id": f"eq.{campaign_id}", "select": "id,name,script_json"}
+    params = {"id": f"eq.{campaign_id}", "select": "id,name,script_json,voice_id"}
 
     last_error: Exception | None = None
     with httpx.Client(timeout=_HTTP_TIMEOUT) as client:
@@ -115,7 +113,9 @@ def load_script_for_campaign(campaign_id: str) -> ScriptConfig:
     script_json = row.get("script_json") or {}
     if script_json:
         _write_cache(campaign_id, script_json)
-    return _parse_script_json(script_json, source=f"Supabase campaign '{name}'")
+    script = _parse_script_json(script_json, source=f"Supabase campaign '{name}'")
+    script.voice_id = row.get("voice_id") or None
+    return script
 
 
 def load_bot_context(bot_id: str) -> BotRunContext:
@@ -126,7 +126,7 @@ def load_bot_context(bot_id: str) -> BotRunContext:
     url = f"{base}/rest/v1/bots"
     params = {
         "id": f"eq.{bot_id}",
-        "select": "id,name,org_id,vicidial_agent_user,campaign_id,campaigns(script_json,name,vicidial_campaign_id)",
+        "select": "id,name,org_id,vicidial_agent_user,campaign_id,campaigns(script_json,name,vicidial_campaign_id,voice_id)",
     }
 
     with httpx.Client(timeout=_HTTP_TIMEOUT) as client:
@@ -152,6 +152,7 @@ def load_bot_context(bot_id: str) -> BotRunContext:
     script = _parse_script_json(
         script_json, source=f"bot '{bot_name}' / campaign '{campaign_name}'"
     )
+    script.voice_id = campaign.get("voice_id") or None
     vicidial_campaign_id = (campaign.get("vicidial_campaign_id") or "").strip() or None
     vicidial = resolve_vicidial_config(org_id)
 
@@ -165,10 +166,72 @@ def load_bot_context(bot_id: str) -> BotRunContext:
         bot_id=bot_id,
         bot_name=bot_name,
         agent_user=agent_user,
+        campaign_id=bot.get("campaign_id"),
         vicidial_campaign_id=vicidial_campaign_id,
         org_id=org_id,
         vicidial=vicidial,
     )
+
+
+_TRANSFER_FIELDS = ("transfer_closer_user", "transfer_closer_name", "transfer_preset")
+
+
+def refresh_transfer_settings(script: ScriptConfig, campaign_id: str | None) -> None:
+    """Re-read closer/preset from Supabase into ``script`` (workers outlive dashboard edits)."""
+    if not campaign_id:
+        return
+    try:
+        base, key = supabase_config()
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.get(
+                f"{base}/rest/v1/campaigns",
+                params={"id": f"eq.{campaign_id}", "select": "script_json,voice_id"},
+                headers=supabase_headers(key),
+            )
+            resp.raise_for_status()
+            rows = resp.json()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Transfer settings refresh failed (keeping startup values): {exc}")
+        return
+    if not rows:
+        return
+    data = rows[0].get("script_json") or {}
+    voice_id = rows[0].get("voice_id") or None
+    if script.voice_id != voice_id:
+        logger.info(f"Campaign voice updated: {script.voice_id!r} -> {voice_id!r}")
+        script.voice_id = voice_id
+    for field in _TRANSFER_FIELDS:
+        value = data.get(field)
+        value = str(value).strip() if value is not None else None
+        if (getattr(script, field) or None) != (value or None):
+            logger.info(f"Campaign {field} updated: {getattr(script, field)!r} -> {value!r}")
+        setattr(script, field, value or None)
+
+    # Everything else the dashboard edits (questions, required answers, lines,
+    # knowledge base) — workers outlive dashboard saves, so apply them per call.
+    if not data.get("greeting") or not data.get("pitch"):
+        return
+    try:
+        fresh = ScriptConfig.from_script_json(data)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Script refresh skipped (bad script_json): {exc}")
+        return
+    changed = []
+    for field in ScriptConfig.model_fields:
+        if field in _TRANSFER_FIELDS or field == "voice_id":
+            continue
+        new_value = getattr(fresh, field)
+        if getattr(script, field) != new_value:
+            setattr(script, field, new_value)
+            changed.append(field)
+    if changed:
+        logger.info(f"Campaign script refreshed for this call: {', '.join(changed)}")
+        try:
+            from .call_trace import trace_call
+
+            trace_call(f"=== script refreshed from dashboard: {', '.join(changed)} ===")
+        except Exception:
+            pass
 
 
 def load_script_for_bot(bot_id: str) -> tuple[ScriptConfig, str]:
@@ -185,7 +248,7 @@ def load_campaign_context(campaign_id: str) -> BotRunContext:
     url = f"{base}/rest/v1/campaigns"
     params = {
         "id": f"eq.{campaign_id}",
-        "select": "id,name,org_id,vicidial_campaign_id,script_json",
+        "select": "id,name,org_id,vicidial_campaign_id,script_json,voice_id",
     }
 
     with httpx.Client(timeout=_HTTP_TIMEOUT) as client:
@@ -200,6 +263,7 @@ def load_campaign_context(campaign_id: str) -> BotRunContext:
     name = row.get("name") or campaign_id
     script_json = row.get("script_json") or {}
     script = _parse_script_json(script_json, source=f"Supabase campaign '{name}'")
+    script.voice_id = row.get("voice_id") or None
     org_id = row.get("org_id")
     vicidial = resolve_vicidial_config(org_id)
 
@@ -208,6 +272,7 @@ def load_campaign_context(campaign_id: str) -> BotRunContext:
         bot_id=None,
         bot_name=name,
         agent_user="MIC-TEST",
+        campaign_id=campaign_id,
         vicidial_campaign_id=(row.get("vicidial_campaign_id") or "").strip() or None,
         org_id=org_id,
         vicidial=vicidial,
@@ -242,31 +307,15 @@ def resolve_script(
     campaign_id: str | None = None,
     bot_id: str | None = None,
     script_file: str | None = None,
-) -> BotRunContext:
-    """Load bot/campaign context from file, Supabase, or bundled/cached fallback."""
+) -> tuple[ScriptConfig, str]:
+    """Load script from file, Supabase, or bundled/cached fallback."""
     if script_file:
         path = Path(script_file)
         if not path.exists():
             raise ScriptLoadError(f"Script file not found: {script_file}")
-        return BotRunContext(
-            script=ScriptConfig.load(str(path)),
-            bot_id=None,
-            bot_name="MIC-TEST",
-            agent_user="MIC-TEST",
-            vicidial_campaign_id=None,
-            org_id=None,
-            vicidial=None,
-        )
+        return ScriptConfig.load(str(path)), "MIC-TEST"
     if bot_id:
-        return load_bot_context(bot_id)
+        return load_script_for_bot(bot_id)
     if campaign_id:
-        return load_campaign_context(campaign_id)
-    return BotRunContext(
-        script=ScriptConfig.load(),
-        bot_id=None,
-        bot_name="MIC-TEST",
-        agent_user="MIC-TEST",
-        vicidial_campaign_id=None,
-        org_id=None,
-        vicidial=None,
-    )
+        return load_script_for_campaign(campaign_id), "MIC-TEST"
+    return ScriptConfig.load(), "MIC-TEST"

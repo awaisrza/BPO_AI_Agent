@@ -42,6 +42,7 @@ class PooledChatterboxTTSService(SpokenChunkTTSSupport, TTSService):
         *,
         sample_rate: int = TELEPHONY_PIPELINE_RATE,
         cache: dict[str, bytes] | None = None,
+        voice: str | None = None,
         **kwargs,
     ):
         super().__init__(
@@ -53,6 +54,8 @@ class PooledChatterboxTTSService(SpokenChunkTTSSupport, TTSService):
         )
         self._telephony = sample_rate == TELEPHONY_PIPELINE_RATE
         self._cache = cache if cache is not None else {}
+        # Campaign voice (local reference WAV on the GPU). None = pool default.
+        self._voice = voice
         self._client = get_inference_client()
         self._infer_lock = asyncio.Lock()
         self._prefetch_tasks: set[asyncio.Task] = set()
@@ -63,10 +66,14 @@ class PooledChatterboxTTSService(SpokenChunkTTSSupport, TTSService):
             f"(telephony={self._telephony}, local_cache={len(self._cache)})"
         )
 
+    def _voice_kw(self) -> dict:
+        return {"voice": self._voice} if self._voice else {}
+
     def clone_with_shared_cache(self) -> "PooledChatterboxTTSService":
         return PooledChatterboxTTSService(
             sample_rate=self.sample_rate,
             cache=self._cache,
+            voice=self._voice,
         )
 
     async def cancel_background_work(self) -> None:
@@ -137,6 +144,7 @@ class PooledChatterboxTTSService(SpokenChunkTTSSupport, TTSService):
                     line,
                     sample_rate=self.sample_rate,
                     telephony=self._telephony,
+                    **self._voice_kw(),
                 )
                 self._cache[line] = pcm
                 logger.debug(f"Pooled prefetch: {line[:48]!r}")
@@ -195,6 +203,7 @@ class PooledChatterboxTTSService(SpokenChunkTTSSupport, TTSService):
                         line,
                         sample_rate=self.sample_rate,
                         telephony=self._telephony,
+                        **self._voice_kw(),
                     )
                     self._cache[line] = pcm
                     cached = pcm

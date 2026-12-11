@@ -1,0 +1,40 @@
+# Runs the dashboard's GPU scheduler every 5 minutes: GPU on for calling hours,
+# off when idle, dead GPU replaced. Free on GitHub; Vercel Hobby cron can't run this often.
+#
+# Repo → Settings → Secrets and variables → Actions:
+#   DASHBOARD_URL         https://<your-dashboard>.vercel.app   (no trailing slash)
+#   CRON_SECRET           same value as CRON_SECRET in Vercel
+#   VERCEL_BYPASS_SECRET  optional, only if the URL is behind Vercel Deployment Protection
+name: GPU schedule
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: gpu-schedule
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Run scheduler
+        env:
+          DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          VERCEL_BYPASS_SECRET: ${{ secrets.VERCEL_BYPASS_SECRET }}
+        run: |
+          if [ -z "$DASHBOARD_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "DASHBOARD_URL / CRON_SECRET secrets not set — skipping."; exit 0
+          fi
+          extra=()
+          if [ -n "$VERCEL_BYPASS_SECRET" ]; then extra=(-H "x-vercel-protection-bypass: $VERCEL_BYPASS_SECRET"); fi
+          code=$(curl -sS -o out.json -w '%{http_code}' --max-time 90 -X POST \
+            -H "Authorization: Bearer $CRON_SECRET" "${extra[@]}" \
+            "$DASHBOARD_URL/api/cron/gpu-schedule")
+          cat out.json; echo
+          echo "HTTP $code"
+          [ "$code" -lt 400 ]

@@ -701,3 +701,379 @@ def test_soft_no_requeues_consent_followup():
     assert "eligibility" in turn.reply.lower() or "thirty" in turn.reply.lower()
     follow = e.take_pending_followup()
     assert follow and "Part A" in follow
+
+
+# --- Call review 2026-12-08: garbled STT + "No." must not hang up a likely lead ---
+
+def _medicare_engine(**kwargs) -> ConversationEngine:
+    script = ScriptConfig(
+        greeting="Hey, this is Alex calling from Healthcare Benefits. How are you doing today?",
+        pitch=(
+            "I'm calling to see if you might qualify for additional benefits with your "
+            "current Medicare plan. Do you have Medicare Part A and Part B?"
+        ),
+        qualifying_questions=["How old are you?"],
+        not_interested_line="No problem at all, thanks for your time.",
+    )
+    e = ConversationEngine(script=script, **kwargs)
+    e.open()
+    return e
+
+
+def test_reviewed_call_no_longer_hangs_up():
+    e = _medicare_engine()
+    e.handle("I'm fine.")                       # pitch + Part A/B
+    turn = e.handle("You know what I do?")      # garbled "yes I do"
+    assert "old" in turn.reply.lower()
+    turn = e.handle("Yes.")                     # not an age -> yes/no fallback
+    assert turn.reply == "Are you 65 or older?"
+    turn = e.handle("Later o'clock.")           # STT garbage is NOT a refusal
+    assert turn.action == Action.SPEAK
+    assert "eligibility" not in turn.reply.lower()
+    assert "65" in turn.reply
+    turn = e.handle("laid up.")                 # retries used up, Part A/B was yes
+    assert turn.action == Action.TRANSFER
+
+
+def test_no_to_age_fallback_is_an_answer_not_a_hangup():
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    e.handle("hmm")                             # -> "Are you 65 or older?"
+    turn = e.handle("No.")
+    # Treated as the answer "under 65" — no rebuttal, no opt-out. The existing
+    # majority rule (Part A/B yes = 1 of 2) then decides; here that is a transfer.
+    assert turn.action == Action.TRANSFER
+    assert "eligibility" not in turn.reply.lower()
+
+
+def test_bare_no_to_age_question_asks_yes_no_version():
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    turn = e.handle("No.")
+    assert turn.action == Action.SPEAK
+    assert turn.reply == "Are you 65 or older?"
+
+
+def test_age_fallback_yes_qualifies():
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    e.handle("what")
+    turn = e.handle("yes I am")
+    assert turn.action == Action.TRANSFER
+
+
+def test_spoken_age_words_are_understood():
+    from app.conversation import _extract_age_years
+
+    assert _extract_age_years("I'm sixty five") == 65
+    assert _extract_age_years("eighty-two years old") == 82
+    assert _extract_age_years("ninety") == 90
+    assert _extract_age_years("a hundred") == 100
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    assert e.handle("I'm seventy one").action == Action.TRANSFER
+
+
+def test_explicit_opt_out_hangs_up_with_dnc():
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    turn = e.handle("please take me off your list")
+    assert turn.action == Action.HANGUP
+    assert turn.disposition == "DNC"
+    assert "list" in turn.reply.lower()
+
+
+def test_later_and_busy_words_alone_are_not_refusals():
+    from app.conversation import heuristic_classifier
+
+    assert heuristic_classifier("later o'clock") != Intent.NEGATIVE
+    assert heuristic_classifier("I'm busy right now") == Intent.NEGATIVE
+    assert heuristic_classifier("call me back later") == Intent.NEGATIVE
+
+
+def test_part_a_no_still_gets_soft_rebuttal():
+    e = _medicare_engine()
+    e.handle("I'm fine.")
+    turn = e.handle("No.")
+    assert turn.action == Action.SPEAK
+    assert e.take_pending_followup().startswith("Do you have Medicare Part A")
+
+
+def test_interpreter_reads_garbled_age():
+    calls = []
+
+    def interpret(question, utterance):
+        calls.append((question, utterance))
+        return {"answer": "unclear", "age": 80}
+
+    e = _medicare_engine(interpret_answer=interpret)
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    turn = e.handle("Later o'clock.")
+    assert calls == [("How old are you?", "Later o'clock.")]
+    assert turn.action == Action.TRANSFER
+
+
+def test_interpreter_failure_falls_back_to_rules():
+    def boom(question, utterance):
+        raise RuntimeError("timeout")
+
+    e = _medicare_engine(interpret_answer=boom)
+    e.handle("I'm fine.")
+    e.handle("Yes I do.")
+    assert e.handle("laid up").reply == "Are you 65 or older?"
+
+
+def test_retry_cap_without_any_yes_moves_on():
+    script = ScriptConfig(
+        greeting="Hi.",
+        pitch="Quick check. Ready?",
+        qualifying_questions=["Do you own your home?", "Is your bill over 100 dollars?"],
+    )
+    e = ConversationEngine(script=script)
+    e.open()
+    e.handle("ok")
+    e.handle("yes")                    # consent -> Q1
+    e.handle("hmm")                    # repeat Q1
+    e.handle("hmm")                    # yes or no?
+    turn = e.handle("hmm")             # give up on Q1 -> Q2 (no yes yet, no transfer)
+    assert turn.reply == "Is your bill over 100 dollars?"
+
+
+def test_gemini_interpretation_parsing():
+    from app.gemini import _parse_interpretation
+
+    assert _parse_interpretation('```json\n{"answer": "yes", "age": null}\n```') == {"answer": "yes", "age": None}
+    assert _parse_interpretation('{"answer": "maybe", "age": "80"}') == {"answer": "unclear", "age": 80}
+    assert _parse_interpretation('{"answer": "no", "age": 7}') == {"answer": "no", "age": None}
+    assert _parse_interpretation("not json") is None
+
+
+def test_new_lines_are_pre_recorded():
+    from app.conversation import _AGE_FALLBACK_QUESTION
+    from app.pipeline import _script_cache_lines
+
+    from app.speech_renderer import prepare_for_speech
+
+    e = _medicare_engine()
+    lines = set(_script_cache_lines(e.script, telephony=True))
+    assert prepare_for_speech(_AGE_FALLBACK_QUESTION) in lines
+    assert any("off our list" in line for line in lines)
+
+
+# --- Per-question required answers (dashboard rules) ---------------------------
+
+def _ruled_engine(rules, questions=None, **kw):
+    data = {
+        "greeting": "Hi.",
+        "pitch": "Medicare check. Do you have Medicare Part A and Part B?",
+        "qualifying_questions": questions or ["How old are you?", "Are you on Medicaid?"],
+        "question_rules": rules,
+    }
+    e = ConversationEngine(script=ScriptConfig.from_script_json(data), **kw)
+    e.open()
+    e.handle("I'm fine.")          # pitch + Part A/B (no rule) asked
+    return e
+
+
+def test_min_age_rule_ends_call_when_under():
+    e = _ruled_engine([{"require": "min_age", "min_age": 65}, {}])
+    e.handle("yes I do")            # Part A/B -> age
+    turn = e.handle("I'm 58")
+    assert turn.action == Action.HANGUP
+    assert "isn't a fit" in turn.reply
+    assert turn.disposition == "NI"
+
+
+def test_min_age_rule_passes_and_continues():
+    e = _ruled_engine([{"require": "min_age", "min_age": 65}, {}])
+    e.handle("yes I do")
+    turn = e.handle("seventy two")
+    assert "Medicaid" in turn.reply
+
+
+def test_min_age_fallback_uses_custom_threshold():
+    e = _ruled_engine([{"require": "min_age", "min_age": 70}, {}])
+    e.handle("yes I do")
+    assert e.handle("hmm").reply == "Are you 70 or older?"
+    turn = e.handle("No.")
+    assert turn.action == Action.HANGUP      # under 70, on_fail=end
+
+
+def test_required_no_rule():
+    e = _ruled_engine([{}, {"require": "no"}])
+    e.handle("yes I do")
+    e.handle("I'm 70")
+    turn = e.handle("yes")                  # on Medicaid -> fails "must be no"
+    assert turn.action == Action.HANGUP
+
+
+def test_continue_on_fail_finishes_questions_then_no_transfer():
+    e = _ruled_engine([{"require": "min_age", "min_age": 65, "on_fail": "continue"}, {}])
+    e.handle("yes I do")
+    turn = e.handle("I'm 50")
+    assert "Medicaid" in turn.reply          # kept going
+    turn = e.handle("no")
+    assert turn.action == Action.HANGUP      # rule failed earlier -> no transfer
+    assert "isn't a fit" in turn.reply       # polite "not a fit", not the opt-out line
+
+
+def test_strict_rules_replace_majority_rule():
+    # Without rules, 1 yes of 3 would not qualify; with rules all passing it transfers.
+    e = _ruled_engine([{"require": "min_age", "min_age": 65}, {"require": "no"}])
+    e.handle("no thanks")                   # soft rebuttal on Part A
+    e.handle("yes I do")
+    e.handle("I'm 80")
+    turn = e.handle("no")
+    assert turn.action == Action.TRANSFER
+
+
+def test_unclear_answer_never_fails_a_rule():
+    e = _ruled_engine([{"require": "min_age", "min_age": 65}, {}])
+    e.handle("yes I do")
+    e.handle("hmm")                         # -> 65 or older?
+    e.handle("hmm")                         # retry
+    turn = e.handle("hmm")                  # give up -> Part A was yes -> closer
+    assert turn.action == Action.TRANSFER
+
+
+def test_rules_parse_and_align_with_questions():
+    s = ScriptConfig.from_script_json(
+        {
+            "greeting": "g",
+            "pitch": "p",
+            "qualifying_questions": ["How old are you?", " ", "Medicaid?"],
+            "question_rules": [{"require": "min_age", "min_age": "65"}, {}, {"require": "bogus"}],
+        }
+    )
+    assert s.qualifying_questions == ["How old are you?", "Medicaid?"]
+    assert [r.require for r in s.question_rules] == ["min_age", "any"]
+    assert s.rule_for("how old are you").min_age == 65
+
+
+def test_dashboard_edits_reach_running_worker(monkeypatch):
+    """Workers load the script once; each call must pick up new rules/lines."""
+    import app.supabase_scripts as ss
+
+    script = ScriptConfig(greeting="Hi", pitch="P", qualifying_questions=["How old are you?"])
+    data = {
+        "greeting": "Hi",
+        "pitch": "P",
+        "qualifying_questions": ["How old are you?"],
+        "question_rules": [{"require": "min_age", "min_age": 65}],
+        "transfer_line": "Connecting you now.",
+    }
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return [{"script_json": data}]
+
+    class _Client:
+        def __init__(self, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            pass
+
+        def get(self, *_a, **_kw):
+            return _Resp()
+
+    monkeypatch.setattr(ss, "supabase_config", lambda: ("https://x", "k"))
+    monkeypatch.setattr(ss.httpx, "Client", _Client)
+    ss.refresh_transfer_settings(script, "c1")
+    assert script.rule_for("How old are you?").min_age == 65
+    assert script.transfer_line == "Connecting you now."
+
+
+# --- Free-form rules: "one of" options and custom AI-checked conditions ----------
+
+def _open_engine(rule, question="Which state do you live in?", **kw):
+    return _ruled_engine([rule, {}], questions=[question, "Do you make your own decisions?"], **kw)
+
+
+def test_one_of_option_passes_without_ai():
+    e = _open_engine({"require": "one_of", "options": ["Texas", "Florida"]})
+    e.handle("yes I do")                         # Part A/B
+    turn = e.handle("I live in Florida")
+    assert "decisions" in turn.reply
+
+
+def test_one_of_other_answer_fails_via_ai():
+    checks = []
+
+    def check(question, condition, utterance):
+        checks.append(condition)
+        return "fail"
+
+    e = _open_engine({"require": "one_of", "options": ["Texas", "Florida"]}, check_condition=check)
+    e.handle("yes I do")
+    turn = e.handle("Ohio")
+    assert turn.action == Action.HANGUP and "isn't a fit" in turn.reply
+    assert "Texas, Florida" in checks[0]
+
+
+def test_custom_condition_pass_and_fail():
+    rule = {"require": "custom", "condition": "Pass if they have a Medicare Advantage plan"}
+
+    e = _open_engine(rule, question="What kind of plan do you have?",
+                     check_condition=lambda q, c, u: "pass")
+    e.handle("yes I do")
+    assert "decisions" in e.handle("the advantage one from Humana").reply
+
+    e = _open_engine(rule, question="What kind of plan do you have?",
+                     check_condition=lambda q, c, u: "fail")
+    e.handle("yes I do")
+    assert e.handle("just original Medicare").action == Action.HANGUP
+
+
+def test_custom_unclear_asks_again_then_closer():
+    rule = {"require": "custom", "condition": "Pass if they have a Medicare Advantage plan"}
+    e = _open_engine(rule, question="What kind of plan do you have?",
+                     check_condition=lambda q, c, u: "unclear")
+    e.handle("yes I do")
+    assert e.handle("hmm").reply == "What kind of plan do you have?"
+    assert e.handle("uh").reply == "Sorry, I didn't catch that. What kind of plan do you have?"
+    assert e.handle("eh").action == Action.TRANSFER   # Part A/B yes -> closer checks
+
+
+def test_custom_bare_no_is_judged_not_treated_as_refusal():
+    rule = {"require": "custom", "condition": "Pass if they do NOT smoke"}
+    e = _open_engine(rule, question="Do you smoke?",
+                     check_condition=lambda q, c, u: "pass" if "no" in u.lower() else "fail")
+    e.handle("yes I do")
+    assert "decisions" in e.handle("No.").reply
+
+
+def test_custom_without_ai_moves_on_for_closer():
+    rule = {"require": "custom", "condition": "Pass if they have a Medicare Advantage plan"}
+    e = _open_engine(rule, question="What kind of plan do you have?")
+    e.handle("yes I do")
+    assert "decisions" in e.handle("the advantage one").reply
+
+
+def test_open_rules_parse():
+    s = ScriptConfig.from_script_json(
+        {
+            "greeting": "g",
+            "pitch": "p",
+            "qualifying_questions": ["State?", "Plan?", "Other?"],
+            "question_rules": [
+                {"require": "one_of", "options": "Texas, Florida ,"},
+                {"require": "custom", "condition": "  Pass if Advantage  "},
+                {"require": "custom", "condition": ""},
+            ],
+        }
+    )
+    assert s.question_rules[0].options == ["Texas", "Florida"]
+    assert s.question_rules[1].condition == "Pass if Advantage"
+    assert s.question_rules[2].require == "any"

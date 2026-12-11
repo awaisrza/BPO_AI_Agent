@@ -117,7 +117,18 @@ def _load_model(device: str):
         from chatterbox.tts_turbo import ChatterboxTurboTTS
 
         logger.info(f"Loading Chatterbox Turbo on {device} (first run downloads weights)...")
-        _shared_model = ChatterboxTurboTTS.from_pretrained(device=device)
+        # from_pretrained() insists on a Hugging Face login (token=True) even though
+        # the weights are public; download them ourselves so no HF_TOKEN is needed.
+        import os
+
+        from huggingface_hub import snapshot_download
+
+        local_path = snapshot_download(
+            repo_id="ResembleAI/chatterbox-turbo",
+            token=os.getenv("HF_TOKEN") or None,
+            allow_patterns=["*.safetensors", "*.json", "*.txt", "*.pt", "*.model"],
+        )
+        _shared_model = ChatterboxTurboTTS.from_local(local_path, device)
         _apply_chatterbox_dtype_patch(_shared_model)
         _shared_device = device
         logger.info(f"Chatterbox ready (sample_rate={_shared_model.sr})")
@@ -165,7 +176,12 @@ def synthesize_pcm_sync(
             norm_loudness=settings.chatterbox_norm_loudness,
         )
     pcm = _tensor_to_pcm16(wav, int(model.sr), sample_rate)
-    return enhance_for_telephony(pcm) if telephony else pcm
+    if not telephony:
+        return pcm
+    from .voice_tuning import tune_for_phone
+
+    # Brisker pace + no dead air inside the line (TELEPHONY_SPEECH_RATE / _MAX_PAUSE_MS).
+    return enhance_for_telephony(tune_for_phone(pcm, sample_rate))
 
 
 def warm_chatterbox_cache_sync(

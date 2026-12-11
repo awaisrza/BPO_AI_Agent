@@ -104,13 +104,41 @@ export FLEET_MEDIA_BASE_PORT="$MEDIA_PORT"
 export SUPERVISOR_PORT="$SUP_PORT"
 
 echo "=== starting supervisor (media=${MEDIA_PORT}, supervisor=${SUP_PORT}) ==="
-echo "    Vast must map public 53604 -> internal ${SUP_PORT}, public 53512 -> internal ${MEDIA_PORT}"
+_sup_pub_var="VAST_TCP_PORT_${SUP_PORT}"
+_media_pub_var="VAST_TCP_PORT_${MEDIA_PORT}"
+if [ -n "${VAST_TCP_PORT_1111:-}" ]; then
+  echo "    Vast public ports: supervisor=${!_sup_pub_var:-NOT MAPPED} (internal ${SUP_PORT}), media=${!_media_pub_var:-NOT MAPPED} (internal ${MEDIA_PORT})"
+  if [ -z "${!_sup_pub_var:-}" ]; then
+    echo "    WARNING: internal port ${SUP_PORT} has no Vast public mapping. Mapped internal ports:"
+    env | grep '^VAST_TCP_PORT_' | sed 's/^VAST_TCP_PORT_/      internal /; s/=/ -> public /'
+  fi
+elif [ -n "${RUNPOD_POD_ID:-}" ]; then
+  _rp_sup_var="RUNPOD_TCP_PORT_${SUP_PORT}"
+  _rp_media_var="RUNPOD_TCP_PORT_${MEDIA_PORT}"
+  echo "    RunPod public IP: ${RUNPOD_PUBLIC_IP:-unknown (expose TCP ports on the pod)}"
+  echo "    RunPod public ports: supervisor=${!_rp_sup_var:-NOT EXPOSED} (internal ${SUP_PORT}), media=${!_rp_media_var:-NOT EXPOSED} (internal ${MEDIA_PORT})"
+  if [ -z "${!_rp_sup_var:-}" ]; then
+    echo "    WARNING: expose TCP port ${SUP_PORT} on the pod. Exposed ports:"
+    env | grep '^RUNPOD_TCP_PORT_' | sed 's/^RUNPOD_TCP_PORT_/      internal /; s/=/ -> public /' || true
+  fi
+  if [ -n "${RUNPOD_PUBLIC_IP:-}" ] && [ -n "${!_rp_sup_var:-}" ]; then
+    echo "    Vercel GPU_SUPERVISOR_URL=http://${RUNPOD_PUBLIC_IP}:${!_rp_sup_var}"
+    echo "    Dialer bridge -> ${RUNPOD_PUBLIC_IP}:${!_rp_media_var:-?} (bot audio)"
+  fi
+else
+  echo "    Map a public port -> internal ${SUP_PORT}, and one -> internal ${MEDIA_PORT}"
+fi
 nohup python run_supervisor.py > /tmp/supervisor.log 2>&1 &
 sleep 20
+
+echo "=== starting voice library builder (records campaign lines; log /tmp/voice_library.log) ==="
+pkill -f run_voice_library_builder 2>/dev/null || true
+nohup python run_voice_library_builder.py > /tmp/voice_library.log 2>&1 &
 
 echo "=== processes ==="
 pgrep -af run_supervisor || echo "NO SUPERVISOR"
 pgrep -af fleet_worker || echo "NO WORKER"
+pgrep -af run_voice_library_builder || echo "NO VOICE LIBRARY BUILDER"
 
 echo "=== health ==="
 curl -sf "http://127.0.0.1:${SUP_PORT}/health" && echo " supervisor OK" || echo " supervisor FAIL"

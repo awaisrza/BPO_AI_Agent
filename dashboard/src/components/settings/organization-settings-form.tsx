@@ -11,6 +11,7 @@ import { createClient, isSupabaseConfigured, supabaseConfigHelp } from "@/lib/su
 import { formatSupabaseError } from "@/lib/errors";
 import { getOrgId } from "@/lib/get-org-id";
 import { DEFAULT_ORG_SETTINGS, mergeOrgSettings } from "@/lib/org-settings";
+import { describeCallingWindow, resolveTimeZone } from "@/lib/gpu/schedule";
 import { isMissingSettingsJsonColumn } from "@/lib/org-settings-migration";
 
 export function OrganizationSettingsForm({ embedded = false }: { embedded?: boolean }) {
@@ -186,7 +187,10 @@ export function OrganizationSettingsForm({ embedded = false }: { embedded?: bool
         />
       </Field>
 
-      <Field label="Calling hours">
+      <Field
+        label="Calling hours"
+        description={`Understood as ${describeCallingWindow(callingHours)} (${resolveTimeZone(timezone)}). Bots and the GPU run only in these hours. Examples: "Mon–Fri 9am–5pm", "9:00 AM – 8:00 PM", "24/7".`}
+      >
         <Input
           value={callingHours}
           onChange={(e) => {

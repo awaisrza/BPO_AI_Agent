@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 
+from .bot_context import VicidialOrgConfig
 from .supabase_client import ScriptLoadError, supabase_config, supabase_headers
 
 

@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { ensureOrganizationForApi } from "@/lib/auth";
-import { createClient } from "@/lib/supabase/server";
+import { requireOrg, type SessionSupabase } from "@/lib/api-auth";
 import { resolveVicidialCreds } from "@/lib/vicidial/connection";
 import {
   fetchVicidialLeads,
@@ -9,13 +8,13 @@ import {
 } from "@/lib/vicidial/leads";
 import { parseDialPhone } from "@/lib/vicidial/phone";
 
-async function defaultVicidialCampaignId(): Promise<string> {
-  const supabase = await createClient();
+async function defaultVicidialCampaignId(supabase: SessionSupabase, orgId: string): Promise<string> {
   const { data } = await supabase
     .from("campaigns")
     .select("vicidial_campaign_id")
+    .eq("org_id", orgId)
     .not("vicidial_campaign_id", "is", null)
-    .order("updated_at", { ascending: false })
+    .order("name", { ascending: true })
     .limit(1)
     .maybeSingle();
   return (
@@ -26,9 +25,10 @@ async function defaultVicidialCampaignId(): Promise<string> {
 }
 
 export async function GET(request: Request) {
-  const org = await ensureOrganizationForApi();
-  const emptyOrg = { vicidial_url: null, vicidial_user: null, vicidial_pass: null };
-  const creds = resolveVicidialCreds(org ?? emptyOrg);
+  const auth = await requireOrg();
+  if (!auth.ok) return auth.response;
+  const { org } = auth.ctx;
+  const creds = resolveVicidialCreds(org);
   if (!creds.configured) {
     return NextResponse.json(
       { error: "Connect ViciDial under Integrations first.", leads: [], summary: null },
@@ -38,7 +38,7 @@ export async function GET(request: Request) {
 
   const campaignId =
     new URL(request.url).searchParams.get("campaign_id")?.trim() ||
-    (await defaultVicidialCampaignId());
+    (await defaultVicidialCampaignId(auth.ctx.supabase, org.id));
 
   try {
     const { leads, detail } = await fetchVicidialLeads(
@@ -70,9 +70,10 @@ type Body = {
 };
 
 export async function POST(request: Request) {
-  const org = await ensureOrganizationForApi();
-  const emptyOrg = { vicidial_url: null, vicidial_user: null, vicidial_pass: null };
-  const creds = resolveVicidialCreds(org ?? emptyOrg);
+  const auth = await requireOrg();
+  if (!auth.ok) return auth.response;
+  const { org } = auth.ctx;
+  const creds = resolveVicidialCreds(org);
   if (!creds.configured) {
     return NextResponse.json({ error: "Connect ViciDial under Integrations first." }, { status: 400 });
   }
@@ -100,7 +101,7 @@ export async function POST(request: Request) {
   }
 
   const campaignId =
-    body.campaign_id?.trim() || (await defaultVicidialCampaignId());
+    body.campaign_id?.trim() || (await defaultVicidialCampaignId(auth.ctx.supabase, org.id));
   const listId =
     body.list_id?.trim() || process.env.VICIDIAL_DEFAULT_LIST_ID?.trim() || "101";
 

@@ -88,10 +88,10 @@ def _log_greeting_cache(script: ScriptConfig) -> None:
     """Warn if the opening line is not pre-cached (Telnyx hangs up after ~3s silence)."""
     try:
         from .chatterbox_tts import TELEPHONY_PIPELINE_RATE
-        from .pipeline import _cached_tts
+        from .pipeline import cached_telephony_tts
         from .speech_renderer import render_speech_telephony
 
-        tts = _cached_tts.get((TELEPHONY_PIPELINE_RATE, True))
+        tts = cached_telephony_tts(script)
         cache = getattr(tts, "_cache", None) if tts else None
         if not cache:
             _event("WARNING: TTS cache empty — first speech may take 3-5s (call may drop)")
@@ -112,10 +112,10 @@ def _log_greeting_cache(script: ScriptConfig) -> None:
 
     try:
         from .chatterbox_tts import TELEPHONY_PIPELINE_RATE
-        from .pipeline import _cached_tts
+        from .pipeline import cached_telephony_tts
         from .speech_renderer import render_speech_telephony, prepare_for_speech
 
-        tts = _cached_tts.get((TELEPHONY_PIPELINE_RATE, True))
+        tts = cached_telephony_tts(script)
         cache = getattr(tts, "_cache", None) if tts else None
         if not cache:
             return
@@ -185,12 +185,7 @@ def _place_telnyx_call(*, to_number: str, from_number: str, answer_url: str) -> 
     ) from last_exc
 
 
-def create_telnyx_app(
-    script: ScriptConfig,
-    agent_user: str,
-    *,
-    vicidial_client=None,
-) -> FastAPI:
+def create_telnyx_app(script: ScriptConfig, agent_user: str) -> FastAPI:
     app = FastAPI(title="AI Fronter Telnyx Phone Test")
 
     @app.get("/health")
@@ -275,12 +270,7 @@ def create_telnyx_app(
     async def websocket_endpoint(websocket: WebSocket) -> None:
         _event("=== /ws INCOMING ===")
         try:
-            await run_telnyx_call(
-                websocket,
-                script,
-                agent_user,
-                vicidial_client=vicidial_client,
-            )
+            await run_telnyx_call(websocket, script, agent_user)
         except Exception as exc:
             _event(f"=== /ws ERROR: {exc} ===\n{traceback.format_exc()}")
             try:
@@ -326,7 +316,6 @@ def run_telnyx_server(
     agent_user: str,
     *,
     dial_to: str | None = None,
-    vicidial_client=None,
 ) -> None:
     """Start the Telnyx phone-test server and optionally place one outbound call."""
     _require_telnyx()
@@ -358,7 +347,7 @@ def run_telnyx_server(
         _build_tts(script=script, sample_rate=TELEPHONY_PIPELINE_RATE, telephony=True)
     _event("Pre-warm complete.")
 
-    app = create_telnyx_app(script, agent_user, vicidial_client=vicidial_client)
+    app = create_telnyx_app(script, agent_user)
 
     print("\n=== AI FRONTER — TELNYX PHONE TEST ===")
     print(f"Public URL:  {settings.local_server_url}")

@@ -24,7 +24,6 @@ import sys
 from loguru import logger
 
 from .config import ScriptConfig
-from .bot_context import BotRunContext
 from .conversation import Action, ConversationEngine
 from .supabase_scripts import ScriptLoadError, resolve_script
 from .browser_call_server import run_browser_server
@@ -33,7 +32,7 @@ from .phone_server import run_phone_server
 from .telnyx_server import run_telnyx_server
 
 
-def _load_script_from_args(args: argparse.Namespace) -> BotRunContext:
+def _load_script_from_args(args: argparse.Namespace) -> tuple[ScriptConfig, str]:
     if args.campaign_id and args.bot_id:
         print("Use only one of --campaign-id or --bot-id.", file=sys.stderr)
         sys.exit(1)
@@ -65,7 +64,7 @@ def run_simulation(script: ScriptConfig) -> None:
         print("\nbye")
 
 
-async def _run_live_async(ctx: BotRunContext) -> None:
+async def _run_live_async(script: ScriptConfig, agent_user: str) -> None:
     try:
         from pipecat.pipeline.worker import PipelineParams, PipelineWorker
         from pipecat.transports.local.audio import LocalAudioTransport, LocalAudioTransportParams
@@ -90,10 +89,9 @@ async def _run_live_async(ctx: BotRunContext) -> None:
 
     pipeline = build_pipeline(
         transport,
-        agent_user=ctx.agent_user,
-        script=ctx.script,
+        agent_user=agent_user,
+        script=script,
         mic_test=True,
-        vicidial_client=ctx.vicidial_client(),
     )
     worker = PipelineWorker(
         pipeline,
@@ -106,11 +104,8 @@ async def _run_live_async(ctx: BotRunContext) -> None:
     )
 
     print("\n=== AI FRONTER — LIVE MIC TEST ===")
-    print(f"Script: {ctx.script.greeting[:50]}...")
-    print(f"Qualifiers: {len(ctx.script.qualifying_questions)} question(s)")
-    if ctx.vicidial_campaign_id:
-        print(f"ViciDial campaign: {ctx.vicidial_campaign_id}")
-    print(f"Agent user: {ctx.agent_user}")
+    print(f"Script: {script.greeting[:50]}...")
+    print(f"Qualifiers: {len(script.qualifying_questions)} question(s)")
     print("Speak into your microphone. The bot will greet you, then follow the script.")
     print("Press Ctrl-C to quit.\n")
 
@@ -119,9 +114,9 @@ async def _run_live_async(ctx: BotRunContext) -> None:
     await runner.run()
 
 
-def run_live(ctx: BotRunContext) -> None:
+def run_live(script: ScriptConfig, agent_user: str) -> None:
     try:
-        asyncio.run(_run_live_async(ctx))
+        asyncio.run(_run_live_async(script, agent_user))
     except KeyboardInterrupt:
         logger.info("Stopped.")
 
@@ -170,31 +165,26 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    ctx = _load_script_from_args(args)
+    script, agent_user = _load_script_from_args(args)
     modes = sum(bool(x) for x in (args.live, args.browser, args.daily, args.phone, args.telnyx))
     if modes > 1:
         print("Use only one of --live, --browser, --daily, --phone, or --telnyx.", file=sys.stderr)
         sys.exit(1)
     if args.browser:
-        run_browser_server(ctx.script, ctx.agent_user)
+        run_browser_server(script, agent_user)
     elif args.daily:
         try:
-            asyncio.run(run_daily_call(ctx.script, ctx.agent_user))
+            asyncio.run(run_daily_call(script, agent_user))
         except KeyboardInterrupt:
             logger.info("Stopped.")
     elif args.phone:
-        run_phone_server(ctx.script, ctx.agent_user, dial_to=args.dial)
+        run_phone_server(script, agent_user, dial_to=args.dial)
     elif args.telnyx:
-        run_telnyx_server(
-            ctx.script,
-            ctx.agent_user,
-            dial_to=args.dial,
-            vicidial_client=ctx.vicidial_client(),
-        )
+        run_telnyx_server(script, agent_user, dial_to=args.dial)
     elif args.live:
-        run_live(ctx)
+        run_live(script, agent_user)
     else:
-        run_simulation(ctx.script)
+        run_simulation(script)
 
 
 if __name__ == "__main__":

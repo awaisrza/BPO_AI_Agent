@@ -36,7 +36,9 @@ fi
 
 echo
 echo "--- mysql ---"
-M="${MYSQL_CMD:-mysql -u custom -pcustom1234 asterisk}"
+# DB access: as root on the dialer, `mysql asterisk` uses /root/.my.cnf. Otherwise
+# export MYSQL_CMD="mysql -u <user> -p<pass> asterisk" before running (never commit passwords).
+M="${MYSQL_CMD:-mysql asterisk}"
 $M -e "SELECT 1 AS ok;" 2>/dev/null || {
   echo "MySQL login failed — set MYSQL_CMD or fix credentials"
   exit 1

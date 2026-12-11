@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { ensureOrganizationForApi } from "@/lib/auth";
-import { createAdminClient, isAdminConfigured } from "@/lib/supabase/admin";
+import { requireOrg } from "@/lib/api-auth";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { normalizeVicidialUrl } from "@/lib/vicidial/connection";
 
 type SaveBody = {
@@ -9,36 +9,10 @@ type SaveBody = {
   vicidial_pass?: string;
 };
 
-function missingServiceRoleResponse() {
-  return NextResponse.json(
-    {
-      error:
-        "Cannot save without SUPABASE_SERVICE_ROLE_KEY. Add it to dashboard/.env.local (Supabase → Settings → API → service_role), restart npm run dev, then Save again.",
-    },
-    { status: 503 },
-  );
-}
-
 export async function GET() {
-  if (!isAdminConfigured()) {
-    return NextResponse.json({
-      vicidial_url: "",
-      vicidial_user: "",
-      password_set: false,
-      configured: false,
-      warning: "Add SUPABASE_SERVICE_ROLE_KEY to load saved ViciDial settings.",
-    });
-  }
-
-  const org = await ensureOrganizationForApi();
-  if (!org) {
-    return NextResponse.json({
-      vicidial_url: "",
-      vicidial_user: "",
-      password_set: false,
-      configured: false,
-    });
-  }
+  const auth = await requireOrg();
+  if (!auth.ok) return auth.response;
+  const { org } = auth.ctx;
 
   return NextResponse.json({
     vicidial_url: org.vicidial_url ?? "",
@@ -49,25 +23,9 @@ export async function GET() {
 }
 
 export async function PATCH(request: Request) {
-  if (!isAdminConfigured()) {
-    return missingServiceRoleResponse();
-  }
-
-  const admin = createAdminClient();
-  if (!admin) {
-    return missingServiceRoleResponse();
-  }
-
-  const org = await ensureOrganizationForApi();
-  if (!org) {
-    return NextResponse.json(
-      {
-        error:
-          "Could not load organization from Supabase. Restart npm run dev after editing .env.local, or run dashboard/supabase/add-org-billing-columns.sql if migrations are incomplete.",
-      },
-      { status: 500 },
-    );
-  }
+  const auth = await requireOrg();
+  if (!auth.ok) return auth.response;
+  const { org } = auth.ctx;
 
   let body: SaveBody = {};
   try {
@@ -92,9 +50,26 @@ export async function PATCH(request: Request) {
     return NextResponse.json({ error: "API password is required the first time." }, { status: 400 });
   }
 
-  const { error } = await admin.from("organizations").update(update).eq("id", org.id);
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  // Own-org update: RLS ("Admins update own org") allows it with the user's session.
+  // The service-role client is only a fallback for projects with older policies;
+  // org.id always comes from the caller's own profile.
+  const { data: updated, error } = await auth.ctx.supabase
+    .from("organizations")
+    .update(update)
+    .eq("id", org.id)
+    .select("id");
+  if (error || !updated?.length) {
+    const admin = createAdminClient();
+    if (!admin) {
+      return NextResponse.json(
+        { error: error?.message ?? "Could not save ViciDial settings." },
+        { status: 500 },
+      );
+    }
+    const { error: adminError } = await admin.from("organizations").update(update).eq("id", org.id);
+    if (adminError) {
+      return NextResponse.json({ error: adminError.message }, { status: 500 });
+    }
   }
 
   return NextResponse.json({ ok: true });

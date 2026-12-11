@@ -1,27 +1,24 @@
 import { NextResponse } from "next/server";
-import { ensureOrganizationForApi, getOrganizationForCampaign } from "@/lib/auth";
+import { requireCampaign, requireOrg } from "@/lib/api-auth";
 import { fetchVicidialClosers } from "@/lib/vicidial/closers";
 import { resolveVicidialCreds } from "@/lib/vicidial/connection";
 
 export async function GET(request: Request) {
   const campaignId = new URL(request.url).searchParams.get("campaignId")?.trim();
-  const org = campaignId
-    ? await getOrganizationForCampaign(campaignId)
-    : await ensureOrganizationForApi();
+  // With a campaignId, also confirm the campaign belongs to the caller's org.
+  const auth = campaignId ? await requireCampaign(campaignId) : await requireOrg();
+  if (!auth.ok) return auth.response;
+  const { org } = auth.ctx;
 
-  const emptyOrg = { vicidial_url: null, vicidial_user: null, vicidial_pass: null };
-  const { baseUrl, user, pass, userGroups, configured } = resolveVicidialCreds(org ?? emptyOrg);
+  const { baseUrl, user, pass, userGroups, configured } = resolveVicidialCreds(org);
 
   if (!configured) {
-    const needsServiceKey = !org;
     return NextResponse.json(
       {
-        error: needsServiceKey
-          ? "Organization not found. Add SUPABASE_SERVICE_ROLE_KEY to dashboard/.env.local, save ViciDial under Integrations, then refresh."
-          : "ViciDial is not connected yet. Add your dialer URL and API login under Integrations.",
+        error: "ViciDial is not connected yet. Add your dialer URL and API login under Integrations.",
         closers: [],
       },
-      { status: needsServiceKey ? 404 : 400 },
+      { status: 400 },
     );
   }
 

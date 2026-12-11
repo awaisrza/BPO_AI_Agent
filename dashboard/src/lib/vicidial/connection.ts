@@ -113,11 +113,17 @@ export function resolveVicidialCreds(
     vicidial_pass?: string;
   },
 ): VicidialCredentials & { configured: boolean } {
+  // Server-wide VICIDIAL_* env vars are a local-dev convenience only. In production
+  // every BPO uses its own saved dialer; falling back to env would send one BPO's
+  // leads to another BPO's (or your own) dialer.
+  const envFallback =
+    process.env.NODE_ENV !== "production" || process.env.VICIDIAL_ENV_FALLBACK === "true";
+  const env = (name: string) => (envFallback ? process.env[name] || "" : "");
   const baseUrl = normalizeVicidialUrl(
-    overrides?.vicidial_url?.trim() || org.vicidial_url || process.env.VICIDIAL_BASE_URL || "",
+    overrides?.vicidial_url?.trim() || org.vicidial_url || env("VICIDIAL_BASE_URL"),
   );
-  const user = (overrides?.vicidial_user?.trim() || org.vicidial_user || process.env.VICIDIAL_API_USER || "").trim();
-  const pass = overrides?.vicidial_pass?.trim() || org.vicidial_pass || process.env.VICIDIAL_API_PASS || "";
+  const user = (overrides?.vicidial_user?.trim() || org.vicidial_user || env("VICIDIAL_API_USER")).trim();
+  const pass = overrides?.vicidial_pass?.trim() || org.vicidial_pass || env("VICIDIAL_API_PASS");
   const userGroups = process.env.VICIDIAL_CLOSER_USER_GROUPS || undefined;
 
   return {
